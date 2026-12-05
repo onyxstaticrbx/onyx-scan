@@ -104,6 +104,9 @@ jobs:
           grep -q "Suppression ignored" "$tmp/sup-invalid.txt"
 
           # init: dry run writes nothing, --write writes both files, a second write refuses
+          # --place is resolved inside the target directory, so give the project its own copy
+          mkdir -p "$tmp/project/examples"
+          cp -r examples/rojo_demo "$tmp/project/examples/rojo_demo"
           python -m onyx.cli init "$tmp/project" --place examples/rojo_demo > "$tmp/init-dry.txt"
           test ! -e "$tmp/project/.github/workflows/onyx.yml"
           test ! -e "$tmp/project/.onyx-baseline.json"
