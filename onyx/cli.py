@@ -25,7 +25,7 @@ from . import sandbox
 from . import finding_help
 from . import policy as policy_mod
 from . import rules as rules_mod
-from .scan import ScanError, scan_file
+from .scan import ENGINE_VERSION, ScanError, is_script_path, scan_file
 from .verify import VerifyError, find_luau, luau_missing_hint, to_report, verify_place
 
 
@@ -80,13 +80,28 @@ def _print_human(report: dict) -> None:
         f"  {place['scripts']} scripts · {cov['lines_scanned']:,} lines · "
         f"{place['client_reachable_remotes']} client-reachable remotes"
     )
+    input_meta = report.get("input") or {}
+    if input_meta.get("kind") == "script":
+        print(f"  standalone script · reachability {input_meta.get('reachability', 'not determined')} "
+              f"— no place tree; unresolved requires still count as unresolved")
     for note in _coverage_notes(report):
         print(f"  coverage: {note}")
     print()
-    if not report["findings"]:
-        print("  No findings.\n")
+    shown = [f for f in report["findings"] if not f.get("suppressed")]
+    if not shown:
+        hidden = len(report["findings"])
+        if hidden:
+            print(f"  No findings shown — {hidden} suppressed by inline comments "
+                  f"(--audit-suppressions lists them).\n")
+        else:
+            print("  No findings.\n")
+        from .output import unresolved_summary
+        for line in unresolved_summary(report):
+            print(line)
+        if unresolved_summary(report):
+            print()
         return
-    for f in report["findings"]:
+    for f in shown:
         sev = f["severity"].upper().ljust(8)
         print(f"  [{sev}] {f['rule_id']}  {f['path']}:{f['line']}")
         print(f"           {f['title']}")
@@ -99,11 +114,40 @@ def _print_human(report: dict) -> None:
         print()
     counts = ", ".join(f"{v} {k}" for k, v in report["counts"].items() if v)
     print(f"  {counts}\n")
+    hidden = len(report["findings"]) - len(shown)
+    if hidden:
+        print(f"  {hidden} suppressed by inline comments (hidden; "
+              f"--audit-suppressions lists them)\n")
+    from .output import unresolved_summary
+    for line in unresolved_summary(report):
+        print(line)
+    if unresolved_summary(report):
+        print()
+
+
+def _print_suppressions(report: dict, input_path: str) -> None:
+    data = report.get("suppressions") or {}
+    suppressed = data.get("suppressed") or []
+    invalid = data.get("invalid") or []
+    if invalid:
+        print("\n  invalid suppressions (they suppressed nothing):")
+        for d in invalid:
+            print(f"    {d['path']}:{d['line']}  {d['rule_id']}  {d['why']}")
+        print()
+    if not suppressed:
+        return
+    print("\n  suppressions in effect:")
+    for d in suppressed:
+        # No author claim: resolving blame would shell out to git inside a folder we were
+        # asked only to read, and git can run commands from that folder's own config.
+        print(f"    {d['path']}:{d['line']}  {d['rule_id']}  reason: {d['reason']}")
+    print()
 
 
 def _scan(args) -> int:
     try:
-        report = scan_file(args.place, budget_seconds=args.time_budget)
+        report = scan_file(args.place, budget_seconds=args.time_budget,
+                           use_suppressions=not args.no_suppressions)
     except ScanError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -111,7 +155,16 @@ def _scan(args) -> int:
     _enrich(report)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
-    if not args.quiet:
+    if getattr(args, "audit_suppressions", False):
+        _print_suppressions(report, args.place)
+    fmt = getattr(args, "format", "human")
+    if fmt == "github":
+        from .output import emit_workflow_commands, github_annotations
+        emit_workflow_commands(github_annotations(report, input_path=args.place))
+    elif fmt == "sarif":
+        from .output import sarif_text
+        print(sarif_text(report, input_path=args.place), end="")
+    elif not args.quiet:
         _print_human(report)
         if report.get("findings"):
             print("  Precision labels were measured on the 0.2.2 engine "
@@ -154,6 +207,10 @@ def _scan(args) -> int:
 
 
 def _verify(args) -> int:
+    if is_script_path(args.place):
+        print("error: `onyx verify` needs a place file; a standalone script has no place tree "
+              "and no remotes to fire, so there is nothing to execute", file=sys.stderr)
+        return 1
     if sandbox.is_windows():
         print(f"error: {sandbox.WINDOWS_VERIFY_UNSUPPORTED}", file=sys.stderr)
         return 1
@@ -204,7 +261,8 @@ def _baseline(args) -> int:
         return 1
     out = Path(args.out) if args.out else Path(".onyx-baseline.json")
     payload = baseline_mod.write(out, report["findings"])
-    print(f"\n  baseline written · {payload['count']} finding(s) recorded as known")
+    print(f"\n  baseline written · {payload['count']} finding(s) recorded as known, "
+          f"not fixed.")
     print(f"  {out}\n")
     print("  CI now fails only on findings that are not in this file.\n")
     return 0
@@ -223,10 +281,12 @@ def _rules() -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="onyx", description="Static exploit scan for Roblox places")
+    ap.add_argument("--version", action="version", version=f"onyx-scan {ENGINE_VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("scan", help="scan a .rbxlx / .rbxmx file or a Rojo project")
-    sp.add_argument("place", help="path to .rbxlx, .rbxmx, a Rojo project directory, or a .project.json")
+    sp = sub.add_parser("scan", help="scan a place, a Rojo project, or a lone .lua/.luau script")
+    sp.add_argument("place", help="path to .rbxlx, .rbxmx, a Rojo project directory, a .project.json, "
+                                  "or a single .lua/.luau script (single-script mode)")
     sp.add_argument("--json", dest="json_out", help="write raw report JSON here")
     sp.add_argument("--fail-on-critical", action="store_true", help="exit 2 if any critical found")
     sp.add_argument("--baseline", dest="baseline_path", default=None,
@@ -236,6 +296,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--time-budget", type=float, default=120.0, metavar="SECONDS",
                     help="wall-clock budget for one place scan; on expiry the report is partial "
                          "and says which scripts were not analyzed (default: 120)")
+    sp.add_argument("--format", choices=("human", "github", "sarif"), default="human",
+                    help="output: human (default), github workflow annotations, or SARIF 2.1.0 JSON")
+    sp.add_argument("--no-suppressions", action="store_true",
+                    help="ignore inline suppression comments (audit the code as written)")
+    sp.add_argument("--audit-suppressions", action="store_true",
+                    help="list every inline suppression in effect: rule, line, reason")
     sp.add_argument("--quiet", action="store_true")
     sp.add_argument("--prompt", action="store_true",
                     help="print a paste-ready fix prompt for every finding")
@@ -247,6 +313,33 @@ def build_parser() -> argparse.ArgumentParser:
     vp.add_argument("--fail-on-confirmed", action="store_true",
                     help="exit 2 if any exploit is confirmed (for CI)")
 
+    rw = sub.add_parser("report-wrong",
+                        help="write a local issue-template report for a finding that was wrong")
+    rw.add_argument("place", help="place, Rojo project directory, or script that was scanned")
+    rw.add_argument("--rule", required=True, help="rule id the finding was reported under")
+    rw.add_argument("--path", default=None,
+                    help="instance path (needed when several findings share the rule)")
+    rw.add_argument("--line", type=int, default=None,
+                    help="line number (needed when several findings share path and rule)")
+    rw.add_argument("--note", required=True,
+                    help="one sentence: why the claim does not hold")
+    rw.add_argument("--out", default=None,
+                    help="markdown file to write (default: onyx-wrong-<rule>.md)")
+    rw.add_argument("--include-snippet", action="store_true",
+                    help="include the code snippet (off by default)")
+    rw.add_argument("--force", action="store_true", help="overwrite an existing report file")
+
+    ip = sub.add_parser("init", help="write a GitHub Actions workflow that runs onyx-scan")
+    ip.add_argument("directory", nargs="?", default=".",
+                    help="project directory to put .github/workflows/ in (default: .)")
+    ip.add_argument("--place", default=".",
+                    help="place, Rojo project directory, or script path the workflow scans")
+    ip.add_argument("--write", action="store_true", help="create the file (default: dry run)")
+    ip.add_argument("--dry-run", action="store_true",
+                    help="print the plan and write nothing (this is the default)")
+    ip.add_argument("--force", action="store_true",
+                    help="overwrite existing generated files (never implied)")
+
     bp = sub.add_parser("baseline", help="record the current findings as known")
     bp.add_argument("place", help="path to .rbxlx, .rbxmx, a Rojo project directory, or a .project.json")
     bp.add_argument("-o", "--out", default=None, help="baseline path (default: .onyx-baseline.json)")
@@ -255,12 +348,80 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _report_wrong(args) -> int:
+    """Write a local issue-template report for one finding; no network, no snippet by default."""
+    from . import report_wrong as report_wrong_mod
+
+    try:
+        report = scan_file(args.place, use_suppressions=not getattr(args, "no_suppressions", False))
+    except ScanError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    findings = [f for f in report["findings"] if f.get("rule_id") == args.rule]
+    if args.path:
+        findings = [f for f in findings if f.get("path") == args.path]
+    if args.line:
+        findings = [f for f in findings if int(f.get("line", 0)) == args.line]
+    if not findings:
+        if args.rule not in rules_mod.RULE_IDS:
+            print(f"error: {args.rule} is not a rule id this scanner can report", file=sys.stderr)
+            return 1
+        print(f"error: {args.rule} was not reported for {args.place}"
+              + (f" at {args.path}:{args.line}" if args.path or args.line else ""),
+              file=sys.stderr)
+        return 1
+    if len(findings) > 1:
+        print(f"error: {len(findings)} findings match {args.rule}; pass --path and/or --line "
+              f"to pick the one that was wrong:", file=sys.stderr)
+        for finding in findings[:10]:
+            print(f"  {finding.get('path')}:{finding.get('line')}", file=sys.stderr)
+        return 1
+    finding = findings[0]
+    source_file = (report.get("sources") or {}).get(finding.get("path", ""), "")
+    snippet = finding.get("snippet") if args.include_snippet else None
+    text, where = report_wrong_mod.build_report(
+        finding, note=args.note, version=ENGINE_VERSION,
+        source_file=source_file, snippet=snippet)
+    out = Path(args.out) if args.out else Path(report_wrong_mod.default_out_name(finding["rule_id"]))
+    if out.is_symlink():
+        print(f"error: {out} is a symlink; refusing to write through it", file=sys.stderr)
+        return 1
+    if out.exists() and not args.force:
+        print(f"error: {out} already exists; refusing to overwrite it without --force",
+              file=sys.stderr)
+        return 1
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        print(f"error: could not write {out}: {exc}", file=sys.stderr)
+        return 1
+    print(f"\n  report written · {out}")
+    print("  preview (byte-identical to the file; nothing was uploaded):")
+    print("--- report ---")
+    print(text, end="")
+    print("--- end ---")
+    print("  paste it into the public 'A finding was wrong' issue form; no file is attached")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    from . import output as output_mod
+    output_mod.install_workflow_safe_streams()
     args = build_parser().parse_args(argv)
     if args.cmd == "scan":
         return _scan(args)
     if args.cmd == "verify":
         return _verify(args)
+    if args.cmd == "report-wrong":
+        return _report_wrong(args)
+
+    if args.cmd == "init":
+        from . import initcmd as initcmd_mod
+        return initcmd_mod.init(args.directory, place=args.place, write=args.write,
+                                force=args.force, dry_run=args.dry_run,
+                                version=ENGINE_VERSION)
+
     if args.cmd == "baseline":
         return _baseline(args)
     return _rules()

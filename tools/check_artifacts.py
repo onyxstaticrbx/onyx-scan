@@ -10,7 +10,10 @@ that builds a distribution must run this check, not just the publish job.
 Usage:
     python tools/check_artifacts.py dist
     python tools/check_artifacts.py dist --json
-Exit: 0 = both artifacts match; 1 = a mismatch.
+Exit: 0 = exactly one wheel and one sdist, both matching; 1 = a mismatch or a
+stale extra artifact. A stale artifact is a real failure: `python -m build` does not
+clear `dist/`, so an old 0.2.2 wheel sitting next to the new one can hide behind
+`glob(...)[0]` and be the file that actually gets inspected.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ WHEEL_MODULES = {
     "onyx/baseline.py",
     "onyx/cli.py",
     "onyx/finding_help.py",
+    "onyx/initcmd.py",
     "onyx/lexer.py",
     "onyx/luau/__init__.py",
     "onyx/luau/harness.luau",
@@ -36,11 +40,14 @@ WHEEL_MODULES = {
     "onyx/luau_ast.py",
     "onyx/place.py",
     "onyx/policy.py",
+    "onyx/report_wrong.py",
     "onyx/require_graph.py",
     "onyx/rojo.py",
     "onyx/rules.py",
+    "onyx/output.py",
     "onyx/sandbox.py",
     "onyx/scan.py",
+    "onyx/suppressions.py",
     "onyx/verify.py",
 }
 
@@ -107,13 +114,19 @@ def main(argv: list[str]) -> int:
     as_json = "--json" in args
     args = [a for a in args if not a.startswith("--")]
     directory = Path(args[0] if args else "dist")
-    sdist = glob.glob(str(directory / "*.tar.gz"))
-    wheel = glob.glob(str(directory / "*.whl"))
+    sdist = sorted(glob.glob(str(directory / "*.tar.gz")))
+    wheel = sorted(glob.glob(str(directory / "*.whl")))
     problems: list[str] = []
     if not sdist:
         problems.append(f"no sdist in {directory}")
+    elif len(sdist) > 1:
+        problems.append(f"{len(sdist)} sdists in {directory} (expected exactly 1): "
+                        + ", ".join(Path(p).name for p in sdist))
     if not wheel:
         problems.append(f"no wheel in {directory}")
+    elif len(wheel) > 1:
+        problems.append(f"{len(wheel)} wheels in {directory} (expected exactly 1): "
+                        + ", ".join(Path(p).name for p in wheel))
     checked = {}
     if sdist:
         problems.extend(check_sdist(Path(sdist[0])))

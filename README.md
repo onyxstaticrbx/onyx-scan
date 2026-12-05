@@ -6,7 +6,7 @@ finding's handler under a mock of the documented Roblox API.
 It is a linter for a narrow class of bug where a client can reach something on the server.
 It is **source-available, not open source** (FSL-1.1-Apache-2.0): read, run and modify it freely,
 including on commercial games; no resale or competing hosted service. It is **not** a security
-audit and not a guarantee. This build is **onyx-scan 0.3.0**; the precision labels were measured
+audit and not a guarantee. This build is **onyx-scan 0.3.1**; the precision labels were measured
 on the 0.2.2 token engine and are not extended to the new cross-file layer.
 
 ```console
@@ -58,7 +58,8 @@ Rojo project with the same vulnerable shape spread across a server script and a 
 Every command below runs against one of them in a clean virtualenv. If you already have a place
 file, `pip install onyx-scan` alone is enough and `onyx scan your-place.rbxlx` works from any directory.
 
-Python 3.10 or newer. The static scan needs only Python.
+Python 3.10 or newer. The static scan needs only Python. `onyx --version` prints the engine
+version that produced a report.
 
 `onyx verify` needs a [Luau](https://github.com/luau-lang/luau/releases) interpreter. The verify
 path is **tested on Linux and WSL 2 (Ubuntu)**. macOS is **untested**; native Windows is **not
@@ -145,12 +146,90 @@ onyx scan examples/rojo_demo                                      # Rojo project
 `--fail-on-critical` is also available for a quick gate. `onyx verify --fail-on-confirmed`
 exits 2 when it confirms an exploit, so both halves can gate CI.
 
+## Inline suppressions
+
+One form, scoped to one rule on the finding's line or the line above it:
+
+```
+-- onyx:suppress ONYX-L001 reason: reviewed; the clamp lands in the next release
+```
+
+It silences only the rule it names. An empty reason is not a suppression, a directive naming an
+unknown rule is not a suppression, and a directive inside a string literal or a block comment is
+not a suppression: each of those suppresses nothing and is reported as `ONYX-S001` instead of
+being quietly obeyed. Suppressed findings stay counted — the human output ends with how many were
+suppressed, `--json` marks each finding `suppressed: true` and lists the reason, and:
+
+```
+onyx scan place.rbxlx --audit-suppressions   # list every suppression in effect: rule, line, reason
+onyx scan place.rbxlx --no-suppressions      # ignore them and audit the code as written
+```
+
+No author is claimed for a suppression: finding it would mean running `git` inside a repository
+the scanner was only asked to read.
+
+## Annotations and SARIF
+
+```
+onyx scan examples/rojo_demo --format github
+onyx scan examples/demo_addcash_before.rbxlx --format sarif > out.sarif
+```
+
+`--format github` prints workflow annotations for a pull request: `::error` for claims,
+`::warning` for leads, and nothing for info notes. Finding text comes from the place file, so
+every value is escaped to GitHub's documented rules, and any non-annotation line that begins
+with `::` is neutralized when the scanner runs inside Actions — a hostile place file cannot forge
+a command. A run emits at most 10 annotations (GitHub's practical limit per step) and one notice
+for the rest; the full set stays in the report.
+
+`--format sarif` writes SARIF 2.1.0 with one rule descriptor per rule id and stable fingerprints
+built from the rule id, the path and the code snippet — not the line number, so an edit above a
+finding does not turn it into a "new" alert. Generating SARIF is local and free. **Uploading it to
+GitHub code scanning is free on public repositories only; private and internal repositories need
+GitHub Code Security, a paid product (purchasable on Team or Enterprise).** `onyx init` never adds
+an upload step, and no output sells anything.
+
+## GitHub Actions setup
+
+```
+onyx init --dry-run        # show the plan and the baseline count; writes nothing
+onyx init --write          # write .github/workflows/onyx.yml and .onyx-baseline.json
+```
+
+`init` scans the `--place` (default `.`) locally, records what it finds as **known, not fixed** in
+`.onyx-baseline.json`, and writes a pull-request workflow that installs `onyx-scan==0.3.1`, scans
+with `--format github --baseline .onyx-baseline.json --fail-on-new`, and keeps
+`permissions: contents: read`. Both actions are pinned to commit SHAs resolved from GitHub's own
+tags when this version was built, not recalled: `actions/checkout` v7.0.1 and
+`actions/setup-python` v7.1.0. The workflow has no SARIF upload step by default (see above for
+why). Existing files are never overwritten without `--force`, and a symlink on any target path
+is refused. No network call is made by `init`. The baseline is meant to be committed: each entry
+records the rule id, the path and a short normalized snippet (up to 160 characters) that the
+fingerprint is built from. It contains no place file and no credentials, but it does contain a
+little of your code, so review it before committing it to a public repository.
+
+## Report a wrong finding
+
+```
+onyx report-wrong place.rbxlx --rule ONYX-L001 --note "the handler clamps the value; the rule missed it"
+```
+
+Writes `onyx-wrong-onyx-l001.md` (or `--out FILE`) in the shape of the public **A finding was
+wrong** issue template, prints the exact preview, and makes no network call. The file carries the
+rule id, path:line, engine version and your one sentence; the code snippet is omitted unless you
+pass `--include-snippet`. If several findings share the rule, pass `--path` and `--line`.
+
 ## Formats
 
 `.rbxlx` (place) and `.rbxmx` (model) are the supported XML formats. A file saved as XML but named
 `.rbxl` or `.rbxm` is read too. A **binary** `.rbxl` cannot be read; export it in Studio via
 *File → Save to File As…*, then pick **Roblox XML Place Files (`*.rbxlx`)** under *Save as type*.
 In Team Create, save **File → Download a Copy** first, open that copy, then save it as XML.
+
+A lone `.lua`/`.luau` script is read in **single-script mode** (`onyx scan path/to/handler.lua`).
+There is no place tree, so the report says reachability is **not determined** — or infers
+`server`/`client` from a `.server.lua`/`.client.lua` filename. Unresolved requires still count as
+unresolved, and `onyx verify` refuses a lone script because there are no remotes to fire.
 
 A directory containing `default.project.json` is read as a **Rojo project**:
 
@@ -174,9 +253,11 @@ and unresolved requires make the result partial, not clean.
 **`onyx rules`?** Lists every rule id and what it catches, so a finding's `ONYX-L***` code can be
 looked up by rule id.
 
-**What if a finding is wrong?** Open a *wrong finding* issue with the rule id, path:line and
-one sentence. That is how the rules get better. Please don't post your place file or any
-credentials.
+**What if a finding is wrong?** Run `onyx report-wrong place.rbxlx --rule ONYX-L001 --note
+"one sentence about why"`. It writes a local markdown file in the shape of the public *wrong
+finding* issue template and prints the exact preview; nothing is uploaded and no code snippet is
+included unless you ask for it. Paste it into the issue form. Please don't post your place file
+or any credentials.
 
 **Windows?** `onyx scan` works on Windows with Python 3.10+ from python.org; it has been tested
 by the maintainer on Windows. `onyx verify` is **not supported on native Windows yet**: it executes

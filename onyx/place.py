@@ -83,6 +83,10 @@ class Instance:
     source: str | None = None
     parent: "Instance | None" = None
     children: list["Instance"] = field(default_factory=list)
+    #: Repo-relative source file for a Rojo-loaded script, and for a lone script its own
+    #: path. Empty for XML places, whose source lines live inside one XML file and are not
+    #: addressable per instance (annotations then omit the file property rather than lie).
+    source_path: str = ""
 
     @property
     def is_script(self) -> bool:
@@ -131,6 +135,13 @@ class Place:
     #: Optional RequireAnalysis, installed by scan_place. Kept as object to avoid a
     #: place -> require_graph import cycle.
     analysis: object | None = None
+    #: How the input was read: "place" (XML .rbxlx/.rbxmx), "rojo" (project directory),
+    #: or "script" (a lone .lua/.luau file). The report carries it so a reader knows which
+    #: place-level facts were not assessed for a loose script.
+    input_kind: str = "place"
+    #: For a loose script only: "" (unknown), "server" or "client" when the filename
+    #: suffix says so. Reachability is never assessed without a place tree either way.
+    script_role: str = ""
 
     @property
     def scripts(self) -> list[Instance]:

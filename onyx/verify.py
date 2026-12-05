@@ -925,7 +925,7 @@ def to_report(result: VerifyResult, scan_report: dict, place_path: str) -> dict:
         "replay_id": scan_report.get("replay_id", ""),
         "kind": "verification",
         "engine": "onyx-static+emulator",
-        "engine_version": "0.3.0",
+        "engine_version": "0.3.1",
         "language": "luau",
         "place_file": place_path,
         "executed": result.executed,

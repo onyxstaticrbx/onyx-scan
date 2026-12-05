@@ -34,6 +34,114 @@ jobs:
           python -m build
           python tools/check_artifacts.py dist
 
+      - name: Run the commands the README documents (Linux)
+        # The README-command test: every command below appears in README-PYPI.md, so the
+        # docs and the shipped CLI cannot drift apart silently.
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/onyx-readme"
+          rm -rf "$tmp"
+          mkdir -p "$tmp"
+          cat > "$tmp/handler.lua" <<'LUA'
+          local ReplicatedStorage = game:GetService("ReplicatedStorage")
+          local event = ReplicatedStorage:WaitForChild("Buy")
+          event.OnServerEvent:Connect(function(player, amount)
+            player.leaderstats.Coins.Value = amount
+          end)
+          LUA
+          # single-script mode: reachability is stated, not guessed
+          python -m onyx.cli scan "$tmp/handler.lua" > "$tmp/single.txt"
+          grep -q "standalone script" "$tmp/single.txt"
+          if ! grep -q "reachability not determined" "$tmp/single.txt"; then
+            echo "single-script mode did not state that reachability is not determined" >&2; exit 1
+          fi
+          set +e
+          python -m onyx.cli verify "$tmp/handler.lua" > "$tmp/verify-script.txt" 2>&1
+          code=$?
+          set -e
+          test "$code" -eq 1
+          grep -q "has no place tree" "$tmp/verify-script.txt"
+
+          # annotations: leads are warnings, escaped, and file paths use forward slashes
+          python -m onyx.cli scan examples/rojo_demo --format github > "$tmp/gh.txt"
+          grep -q "::warning" "$tmp/gh.txt"
+          grep -q "file=src/server/main.server.lua" "$tmp/gh.txt"
+          if grep -q "::error" "$tmp/gh.txt"; then
+            echo "the lead-only example produced an error annotation" >&2; exit 1
+          fi
+
+          # SARIF: 2.1.0, current engine, at least one result
+          python -m onyx.cli scan examples/demo_addcash_before.rbxlx --format sarif > "$tmp/out.sarif"
+          python -c "import json,sys; from onyx.scan import ENGINE_VERSION as V; d=json.load(open(sys.argv[1])); assert d['version']=='2.1.0'; assert d['runs'][0]['tool']['driver']['version']==V; assert d['runs'][0]['results']" "$tmp/out.sarif"
+
+          # suppressions: valid suppresses and is counted; invalid suppresses nothing; audit lists
+          cat > "$tmp/sup.lua" <<'LUA'
+          local ReplicatedStorage = game:GetService("ReplicatedStorage")
+          local event = ReplicatedStorage:WaitForChild("Buy")
+          -- onyx:suppress ONYX-L001 reason: reviewed; the clamp lands next release
+          event.OnServerEvent:Connect(function(player, amount)
+            player.leaderstats.Coins.Value = amount
+          end)
+          LUA
+          python -m onyx.cli scan "$tmp/sup.lua" --json "$tmp/sup.json" > "$tmp/sup.txt"
+          grep -q "suppressed by inline comments" "$tmp/sup.txt"
+          python -c "import json,sys; d=json.load(open(sys.argv[1])); s=d['suppressions']['suppressed']; assert s and s[0]['rule_id']=='ONYX-L001'; assert any(f.get('suppressed') for f in d['findings']); assert d['coverage']['suppressed']==1" "$tmp/sup.json"
+          python -m onyx.cli scan "$tmp/sup.lua" --audit-suppressions > "$tmp/audit.txt"
+          grep -q "reason: reviewed; the clamp lands next release" "$tmp/audit.txt"
+          if grep -q "author:" "$tmp/audit.txt"; then echo "audit claimed an author" >&2; exit 1; fi
+          python -m onyx.cli scan "$tmp/sup.lua" --no-suppressions > "$tmp/nosup.txt"
+          grep -q "\[CRITICAL\] ONYX-L001" "$tmp/nosup.txt"
+          cat > "$tmp/sup-invalid.lua" <<'LUA'
+          local ReplicatedStorage = game:GetService("ReplicatedStorage")
+          local event = ReplicatedStorage:WaitForChild("Buy")
+          -- onyx:suppress ONYX-L001 reason:
+          event.OnServerEvent:Connect(function(player, amount)
+            player.leaderstats.Coins.Value = amount
+          end)
+          LUA
+          python -m onyx.cli scan "$tmp/sup-invalid.lua" > "$tmp/sup-invalid.txt"
+          grep -q "Suppression ignored" "$tmp/sup-invalid.txt"
+
+          # init: dry run writes nothing, --write writes both files, a second write refuses
+          python -m onyx.cli init "$tmp/project" --place examples/rojo_demo > "$tmp/init-dry.txt"
+          test ! -e "$tmp/project/.github/workflows/onyx.yml"
+          test ! -e "$tmp/project/.onyx-baseline.json"
+          grep -q "recorded as known, not fixed" "$tmp/init-dry.txt"
+          python -m onyx.cli init "$tmp/project" --place examples/rojo_demo --write > "$tmp/init-write.txt"
+          test -f "$tmp/project/.github/workflows/onyx.yml"
+          test -f "$tmp/project/.onyx-baseline.json"
+          version=$(python -c "from onyx.scan import ENGINE_VERSION; print(ENGINE_VERSION)")
+          grep -F -q "onyx-scan==$version" "$tmp/project/.github/workflows/onyx.yml"
+          grep -q "contents: read" "$tmp/project/.github/workflows/onyx.yml"
+          grep -q "fail-on-new" "$tmp/project/.github/workflows/onyx.yml"
+          if grep -q "upload-sarif" "$tmp/project/.github/workflows/onyx.yml"; then
+            echo "init added a SARIF upload step by default" >&2; exit 1
+          fi
+          set +e
+          python -m onyx.cli init "$tmp/project" --place examples/rojo_demo --write > "$tmp/init-again.txt" 2>&1
+          code=$?
+          set -e
+          test "$code" -eq 1
+          grep -q -- "--force" "$tmp/init-again.txt"
+
+          # report-wrong: local file, default no snippet, preview, optional snippet
+          python -m onyx.cli report-wrong examples/demo_addcash_before.rbxlx --rule ONYX-L001 \
+            --note "the handler clamps the amount before writing it" --out "$tmp/wrong.md" > "$tmp/wrong.txt"
+          grep -q "report written" "$tmp/wrong.txt"
+          grep -q "ONYX-L001" "$tmp/wrong.md"
+          if grep -F -q '```' "$tmp/wrong.md"; then echo "report-wrong included a snippet by default" >&2; exit 1; fi
+          python -m onyx.cli report-wrong examples/demo_addcash_before.rbxlx --rule ONYX-L001 \
+            --note "snippet requested explicitly" --include-snippet --out "$tmp/wrong-snippet.md" > /dev/null
+          grep -F -q '```lua' "$tmp/wrong-snippet.md"
+
+          # every command above is documented in the README (README-command test)
+          for needle in "onyx init --dry-run" "onyx init --write" "onyx report-wrong" \
+                        "--format github" "--format sarif" "--no-suppressions" \
+                        "--audit-suppressions" "-- onyx:suppress"; do
+            grep -F -q -- "$needle" README-PYPI.md || { echo "README does not document: $needle" >&2; exit 1; }
+          done
+
       - name: Scan the Rojo project example
         shell: bash
         run: |

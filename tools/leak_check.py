@@ -40,6 +40,14 @@ PUBLIC_HANDLE = "onyxstaticrbx"
 
 #: generic long-hex (32, 40, 64 chars - sha1/sha256 and similar digests)
 LONG_HASH = re.compile(r"\b[0-9a-f]{32,}\b")
+#: Public upstream commit ids, not private hashes: the two GitHub action pins written by
+#: `onyx init` (onyx/initcmd.py) are public SHAs from actions/checkout and
+#: actions/setup-python. They are allow-listed by value so an unrelated 40-hex string in
+#: any other file is still reported.
+ALLOWED_HASHES = frozenset({
+    "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+})
 #: bytes that make a file non-text; a file with NUL is not scanned as text
 NUL = b"\x00"
 
@@ -116,12 +124,12 @@ def scan_tree(tree: Path, handles: list[str], place_ids: list[str],
                     findings.append({"file": str(rel), "line": lineno, "kind": name,
                                      "match": m.group(0)[:80]})
             m = LONG_HASH.search(line)
-            if m:
+            if m and m.group(0) not in ALLOWED_HASHES:
                 findings.append({"file": str(rel), "line": lineno, "kind": "private-hash",
                                  "match": m.group(0)[:80]})
             if hash_re:
                 m = hash_re.search(line)
-                if m:
+                if m and m.group(0) not in ALLOWED_HASHES:
                     findings.append({"file": str(rel), "line": lineno, "kind": "private-hash",
                                      "match": m.group(0)})
             for handle in handles:
