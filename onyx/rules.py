@@ -25,6 +25,16 @@ from .place import Instance, Place
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
+#: Every rule id the public scanner can emit. Inline suppressions are validated against
+#: this set: an id outside it suppresses nothing and is reported instead of being kept
+#: quiet (a file received from someone else must not silence a rule we do not have).
+RULE_IDS = frozenset({
+    "ONYX-L001", "ONYX-L002", "ONYX-L003", "ONYX-L004", "ONYX-L005", "ONYX-L006",
+    "ONYX-L007", "ONYX-L008", "ONYX-L009", "ONYX-L010", "ONYX-L011", "ONYX-L012",
+    "ONYX-L013", "ONYX-L014", "ONYX-L015", "ONYX-L016", "ONYX-L017", "ONYX-L018",
+    "ONYX-L020", "ONYX-L021", "ONYX-P001", "ONYX-P002",
+})
+
 CURRENCY_NAMES = frozenset(
     {
         "leaderstats",
@@ -142,6 +152,10 @@ class Finding:
     #: False when the finding shape is newer than the measured labels. It is a lead, not a
     #: measured claim, and the CLI prints `no measured rate` for it.
     measured: bool = True
+    #: True when an inline suppression comment named this rule on this line or the line
+    #: above. The finding is still reported and counted; the flag is what `--audit-
+    #: suppressions` and the JSON make visible, and the human summary hides it by default.
+    suppressed: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -157,6 +171,7 @@ class Finding:
             "confirmed": self.confirmed,
             "sink": self.sink,
             "measured": self.measured,
+            "suppressed": self.suppressed,
         }
 
 
@@ -205,6 +220,11 @@ class ScanResult:
     place_summary: dict
     findings: list[Finding] = field(default_factory=list)
     coverage: dict = field(default_factory=dict)
+    #: Valid inline suppressions that matched a finding: rule, path, line, reason.
+    suppressed: list[dict] = field(default_factory=list)
+    #: Directives that suppressed nothing because they were malformed or named an unknown
+    #: rule. Reported as info findings and listed here for the audit output.
+    invalid_suppressions: list[dict] = field(default_factory=list)
 
     @property
     def critical(self) -> list[Finding]:
@@ -1303,14 +1323,14 @@ def _mentions_param_object(body: list[Token], params: set[str]) -> bool:
 # --------------------------------------------------------------------------
 
 
-#: Demoted 2026-11-21 (order 7c): the post-fix batch measured this rule at 9/25 = 37.5% tp,
-#: below the 60% line -- 15 of 25 were display/sound/aim or server-validated effects. The rule
+#: Demoted 2026-11-21 (order 7c): the post-fix batch measured this rule at 9/24 = 37.5% tp,
+#: below the 60% line -- 15 of 24 were display/sound/aim or server-validated effects. The rule
 #: had already been narrowed twice, so the claim is withdrawn rather than narrowed a third
 #: time; the shape stays visible as a context note and does not enter a precision denominator.
 _L002_NOTE = (
     "Context note, not a vulnerability claim: client input reaches a server state write. "
-    "Measured 9/25 = 37.5% as a defect on the 2026-11-21 post-fix batch, below the 60% "
-    "line; fifteen of the twenty-five were display/sound/aim or server-validated effects. "
+    "Measured 9/24 = 37.5% as a defect on the 2026-11-21 post-fix batch, below the 60% "
+    "line; fifteen of the twenty-four were display/sound/aim or server-validated effects. "
     "The rule was narrowed twice before this and still could not carry the claim. Read it "
     "as 'confirm the callee validates', not as a defect. Demoted 2026-11-21."
 )
@@ -2978,7 +2998,8 @@ def _role(inst: Instance) -> str:
     return "module"
 
 
-def scan_place(place: Place, *, budget_seconds: float | None = None) -> ScanResult:
+def scan_place(place: Place, *, budget_seconds: float | None = None,
+               use_suppressions: bool = True) -> ScanResult:
     findings: list[Finding] = []
     texts: list[str] = []
     deadline = (time.monotonic() + budget_seconds
@@ -3057,4 +3078,47 @@ def scan_place(place: Place, *, budget_seconds: float | None = None) -> ScanResu
         coverage["scripts_skipped"] = int(place.coverage.get("scripts_skipped", 0))
         coverage["unresolved_requires"] = int(coverage.get("require_unresolved", 0))
 
-    return ScanResult(place_summary=place.summary(), findings=unique, coverage=coverage)
+    suppressed: list[dict] = []
+    invalid_suppressions: list[dict] = []
+    if use_suppressions:
+        from .suppressions import collect as _collect_suppressions
+
+        allow: dict[tuple[str, int, str], str] = {}
+        for inst in place.scripts:
+            valid, bad = _collect_suppressions(inst.source or "", RULE_IDS)
+            for directive in valid:
+                # The directive acts on the finding's own line or the line above it. That
+                # is: a directive at line L covers findings at L and L+1, nothing else.
+                for target_line in (directive.line, directive.line + 1):
+                    allow[(inst.path, target_line, directive.rule)] = directive.reason
+            for directive in bad:
+                invalid_suppressions.append({
+                    "rule_id": directive.rule, "path": inst.path,
+                    "line": directive.line, "why": directive.why,
+                })
+                # Report it as a finding that suppressed nothing, so silence is impossible.
+                unique.append(Finding(
+                    rule_id="ONYX-S001", severity="info",
+                    title="Suppression ignored — " + directive.why,
+                    consequence=("An inline suppression must name a known rule and a reason. "
+                                 "This comment suppressed nothing; the finding it was meant to "
+                                 "silence, if present, is still counted."),
+                    path=inst.path, line=directive.line,
+                    snippet=(inst.source or "").splitlines()[max(0, directive.line - 1)][:160]
+                    if (inst.source or "").splitlines() else "",
+                    fix="", confidence="high", measured=False,
+                ))
+        for finding in unique:
+            reason = allow.get((finding.path, finding.line, finding.rule_id))
+            if reason is not None and not finding.suppressed:
+                finding.suppressed = True
+                suppressed.append({"rule_id": finding.rule_id, "path": finding.path,
+                                   "line": finding.line, "reason": reason})
+        unique.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.path, f.line))
+        if suppressed:
+            coverage["suppressed"] = len(suppressed)
+        if invalid_suppressions:
+            coverage["suppression_invalid"] = len(invalid_suppressions)
+
+    return ScanResult(place_summary=place.summary(), findings=unique, coverage=coverage,
+                      suppressed=suppressed, invalid_suppressions=invalid_suppressions)

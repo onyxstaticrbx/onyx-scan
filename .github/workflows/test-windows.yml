@@ -36,6 +36,118 @@ jobs:
           python tools/check_artifacts.py dist
           if ($LASTEXITCODE -ne 0) { throw "artifact check failed with exit $LASTEXITCODE" }
 
+      - name: Run the commands the README documents (Windows)
+        # The README-command test, run on Windows too: this is where annotation paths with
+        # backslashes used to attach to nothing, so the forward-slash check lives here.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmp = Join-Path $env:RUNNER_TEMP "onyx-readme"
+          Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $tmp | Out-Null
+          $handler = @'
+          local ReplicatedStorage = game:GetService("ReplicatedStorage")
+          local event = ReplicatedStorage:WaitForChild("Buy")
+          event.OnServerEvent:Connect(function(player, amount)
+            player.leaderstats.Coins.Value = amount
+          end)
+          '@
+          Set-Content -Path "$tmp/handler.lua" -Value $handler
+
+          # single-script mode: reachability is stated, not guessed
+          python -m onyx.cli scan "$tmp/handler.lua" > "$tmp/single.txt"
+          if ($LASTEXITCODE -ne 0) { throw "single-script scan failed with exit $LASTEXITCODE" }
+          if (-not (Select-String -Path "$tmp/single.txt" -Pattern "standalone script" -SimpleMatch -Quiet)) { throw "single-script mode did not identify the input" }
+          if (-not (Select-String -Path "$tmp/single.txt" -Pattern "reachability not determined" -SimpleMatch -Quiet)) { throw "single-script mode did not state that reachability is not determined" }
+          python -m onyx.cli verify "$tmp/handler.lua" > "$tmp/verify-script.txt" 2>&1
+          $code = $LASTEXITCODE
+          if ($code -ne 1) { throw "verify on a standalone script should fail closed with exit 1, got $code" }
+          if (-not (Select-String -Path "$tmp/verify-script.txt" -Pattern "has no place tree" -SimpleMatch -Quiet)) { throw "verify did not explain the missing place tree" }
+          if (Select-String -Path "$tmp/verify-script.txt" -Pattern "Traceback" -SimpleMatch -Quiet) { throw "verify printed a traceback instead of a message" }
+
+          # annotations: a lead is a warning, repo-relative, forward slashes only
+          python -m onyx.cli scan examples/rojo_demo --format github > "$tmp/gh.txt"
+          if ($LASTEXITCODE -ne 0) { throw "github-format scan failed with exit $LASTEXITCODE" }
+          $gh = Get-Content -Path "$tmp/gh.txt" -Raw
+          if ($gh -notmatch "::warning") { throw "the lead was not annotated as a warning" }
+          if ($gh -notmatch "file=src/server/main.server.lua") { throw "the annotation is not repo-relative with forward slashes" }
+          if ($gh.Contains("file=src\server")) { throw "the annotation used a Windows backslash path" }
+          if ($gh -match "::error") { throw "the lead-only example produced an error annotation" }
+
+          # SARIF: 2.1.0, current engine, at least one result
+          python -m onyx.cli scan examples/demo_addcash_before.rbxlx --format sarif > "$tmp/out.sarif"
+          if ($LASTEXITCODE -ne 0) { throw "sarif scan failed with exit $LASTEXITCODE" }
+          python -c "import json,sys; from onyx.scan import ENGINE_VERSION as V; d=json.load(open(sys.argv[1], encoding='utf-8')); assert d['version']=='2.1.0'; assert d['runs'][0]['tool']['driver']['version']==V; assert d['runs'][0]['results']" "$tmp/out.sarif"
+          if ($LASTEXITCODE -ne 0) { throw "SARIF structure check failed" }
+
+          # suppressions: valid suppresses and is counted; invalid suppresses nothing; audit lists
+          $sup = @'
+          local ReplicatedStorage = game:GetService("ReplicatedStorage")
+          local event = ReplicatedStorage:WaitForChild("Buy")
+          -- onyx:suppress ONYX-L001 reason: reviewed; the clamp lands next release
+          event.OnServerEvent:Connect(function(player, amount)
+            player.leaderstats.Coins.Value = amount
+          end)
+          '@
+          Set-Content -Path "$tmp/sup.lua" -Value $sup
+          python -m onyx.cli scan "$tmp/sup.lua" --json "$tmp/sup.json" > "$tmp/sup.txt"
+          if ($LASTEXITCODE -ne 0) { throw "suppression scan failed with exit $LASTEXITCODE" }
+          if (-not (Select-String -Path "$tmp/sup.txt" -Pattern "suppressed by inline comments" -SimpleMatch -Quiet)) { throw "the report did not count the suppression" }
+          python -c "import json,sys; d=json.load(open(sys.argv[1], encoding='utf-8')); s=d['suppressions']['suppressed']; assert s and s[0]['rule_id']=='ONYX-L001'; assert any(f.get('suppressed') for f in d['findings']); assert d['coverage']['suppressed']==1" "$tmp/sup.json"
+          if ($LASTEXITCODE -ne 0) { throw "the suppression was not recorded correctly in JSON" }
+          python -m onyx.cli scan "$tmp/sup.lua" --audit-suppressions > "$tmp/audit.txt"
+          if (-not (Select-String -Path "$tmp/audit.txt" -Pattern "reason: reviewed; the clamp lands next release" -SimpleMatch -Quiet)) { throw "audit did not list the suppression reason" }
+          if (Select-String -Path "$tmp/audit.txt" -Pattern "author:" -SimpleMatch -Quiet) { throw "audit claimed an author" }
+          python -m onyx.cli scan "$tmp/sup.lua" --no-suppressions > "$tmp/nosup.txt"
+          if (-not (Select-String -Path "$tmp/nosup.txt" -Pattern "[CRITICAL] ONYX-L001" -SimpleMatch -Quiet)) { throw "--no-suppressions did not report the finding as written" }
+          $bad = @'
+          local ReplicatedStorage = game:GetService("ReplicatedStorage")
+          local event = ReplicatedStorage:WaitForChild("Buy")
+          -- onyx:suppress ONYX-L001 reason:
+          event.OnServerEvent:Connect(function(player, amount)
+            player.leaderstats.Coins.Value = amount
+          end)
+          '@
+          Set-Content -Path "$tmp/sup-invalid.lua" -Value $bad
+          python -m onyx.cli scan "$tmp/sup-invalid.lua" > "$tmp/sup-invalid.txt"
+          if (-not (Select-String -Path "$tmp/sup-invalid.txt" -Pattern "Suppression ignored" -SimpleMatch -Quiet)) { throw "an invalid suppression was not reported" }
+
+          # init: dry run writes nothing, --write writes both files, a second write refuses
+          # --place is resolved inside the target directory, so give the project its own copy
+          New-Item -ItemType Directory -Force -Path "$tmp/project/examples" | Out-Null
+          Copy-Item -Recurse examples/rojo_demo "$tmp/project/examples/rojo_demo"
+          python -m onyx.cli init "$tmp/project" --place examples/rojo_demo > "$tmp/init-dry.txt"
+          if ($LASTEXITCODE -ne 0) { throw "init --dry-run failed with exit $LASTEXITCODE" }
+          if ((Test-Path "$tmp/project/.github/workflows/onyx.yml") -or (Test-Path "$tmp/project/.onyx-baseline.json")) { throw "init --dry-run wrote files" }
+          if (-not (Select-String -Path "$tmp/init-dry.txt" -Pattern "recorded as known, not fixed" -SimpleMatch -Quiet)) { throw "init did not call the baseline known, not fixed" }
+          python -m onyx.cli init "$tmp/project" --place examples/rojo_demo --write > "$tmp/init-write.txt"
+          if ($LASTEXITCODE -ne 0) { throw "init --write failed with exit $LASTEXITCODE" }
+          if (-not (Test-Path "$tmp/project/.github/workflows/onyx.yml")) { throw "init did not write the workflow" }
+          if (-not (Test-Path "$tmp/project/.onyx-baseline.json")) { throw "init did not write the baseline" }
+          $version = (python -c "from onyx.scan import ENGINE_VERSION; print(ENGINE_VERSION)").Trim()
+          if (-not (Select-String -Path "$tmp/project/.github/workflows/onyx.yml" -Pattern ("onyx-scan==" + $version) -SimpleMatch -Quiet)) { throw "init did not pin the current version" }
+          if (-not (Select-String -Path "$tmp/project/.github/workflows/onyx.yml" -Pattern "contents: read" -SimpleMatch -Quiet)) { throw "init did not keep contents: read" }
+          if (-not (Select-String -Path "$tmp/project/.github/workflows/onyx.yml" -Pattern "fail-on-new" -SimpleMatch -Quiet)) { throw "init did not use the baseline gate" }
+          if (Select-String -Path "$tmp/project/.github/workflows/onyx.yml" -Pattern "upload-sarif" -SimpleMatch -Quiet) { throw "init added a SARIF upload step by default" }
+          python -m onyx.cli init "$tmp/project" --place examples/rojo_demo --write > "$tmp/init-again.txt" 2>&1
+          $code = $LASTEXITCODE
+          if ($code -ne 1) { throw "a second init should refuse to overwrite, got exit $code" }
+          if (-not (Select-String -Path "$tmp/init-again.txt" -Pattern "--force" -SimpleMatch -Quiet)) { throw "the refusal did not mention --force" }
+
+          # report-wrong: local file, default no snippet, optional snippet
+          python -m onyx.cli report-wrong examples/demo_addcash_before.rbxlx --rule ONYX-L001 --note "the handler clamps the amount before writing it" --out "$tmp/wrong.md" > "$tmp/wrong.txt"
+          if ($LASTEXITCODE -ne 0) { throw "report-wrong failed with exit $LASTEXITCODE" }
+          if (-not (Select-String -Path "$tmp/wrong.txt" -Pattern "report written" -SimpleMatch -Quiet)) { throw "report-wrong did not write the report" }
+          if (-not (Select-String -Path "$tmp/wrong.md" -Pattern "ONYX-L001" -SimpleMatch -Quiet)) { throw "the report does not carry the rule id" }
+          if (Select-String -Path "$tmp/wrong.md" -Pattern '```' -SimpleMatch -Quiet) { throw "report-wrong included a snippet by default" }
+          python -m onyx.cli report-wrong examples/demo_addcash_before.rbxlx --rule ONYX-L001 --note "snippet requested explicitly" --include-snippet --out "$tmp/wrong-snippet.md" > $null
+          if ($LASTEXITCODE -ne 0) { throw "report-wrong --include-snippet failed with exit $LASTEXITCODE" }
+          if (-not (Select-String -Path "$tmp/wrong-snippet.md" -Pattern '```lua' -SimpleMatch -Quiet)) { throw "the explicitly requested snippet is missing" }
+
+          # every command above is documented in the README (README-command test)
+          foreach ($needle in @("onyx init --dry-run", "onyx init --write", "onyx report-wrong", "--format github", "--format sarif", "--no-suppressions", "--audit-suppressions", "-- onyx:suppress")) {
+            if (-not (Select-String -Path README-PYPI.md -Pattern $needle -SimpleMatch -Quiet)) { throw "README does not document: $needle" }
+          }
       - name: Scan the Rojo project example
         shell: pwsh
         run: |

@@ -6,11 +6,38 @@ import hashlib
 import time
 from pathlib import Path
 
-from .place import Place, PlaceParseError, load_place
+from .place import Instance, Place, PlaceParseError, load_place
 from .rules import SEVERITY_ORDER, ScanResult, scan_place
 
 ENGINE = "onyx-static"
-ENGINE_VERSION = "0.3.0"
+ENGINE_VERSION = "0.3.1"
+
+#: A loose script can be scanned without a place file. Its suffix is the only place we can
+#: learn a role from, and only when it says so: `handler.server.lua` / `handler.client.lua`.
+SCRIPT_SUFFIXES = (".lua", ".luau")
+SCRIPT_ROLE_NOTE = (
+    "A standalone script has no place tree: whether it runs on the server or client, and "
+    "which remotes are client-reachable, is not assessed. Unresolved `require` calls still "
+    "count as unresolved."
+)
+
+
+def is_script_path(path: str | Path) -> bool:
+    """True for a lone Luau source file (the single-script input kind)."""
+    return Path(str(path)).suffix.lower() in SCRIPT_SUFFIXES
+
+
+def _script_class_and_role(path: Path) -> tuple[str, str]:
+    """(class_name, script_role). Only the filename suffix can assign a role."""
+    name = path.name.lower()
+    if name.endswith(".server.lua") or name.endswith(".server.luau"):
+        return "Script", "server"
+    if name.endswith(".client.lua") or name.endswith(".client.luau"):
+        return "LocalScript", "client"
+    # Unknown role. `Script` is the least surprising class for rules that act on a server
+    # handler, but the report says reachability was not determined; it never claims one.
+    return "Script", ""
+
 
 
 class ScanError(Exception):
@@ -127,31 +154,56 @@ def scan_source(source: str, *, class_name: str = "Script",
 
 
 def load_input(path: str | Path) -> Place:
-    """Load a place file or a Rojo project directory into one Place model.
+    """Load a place file, a Rojo project directory, or a lone .lua/.luau script into one
+    Place model.
 
     The caller should not care which input produced the Place; rules and the emulator
-    both see the same instance tree.
+    both see the same instance tree. A loose script gets a one-script tree and no place
+    around it, which is exactly what the report then admits: no reachability assessment.
     """
     p = Path(path)
     if p.is_dir() or p.name.endswith(".project.json"):
         from .rojo import load_rojo_project
         try:
-            return load_rojo_project(p)
+            place = load_rojo_project(p)
         except PlaceParseError as exc:
             raise ScanError(str(exc)) from exc
+        place.input_kind = "rojo"
+        return place
+    if is_script_path(p):
+        if not p.is_file():
+            raise ScanError(f"{p} is not a file")
+        try:
+            source = p.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ScanError(f"cannot read {p}: {exc}") from exc
+        class_name, role = _script_class_and_role(p)
+        root = Instance(class_name="DataModel", name="game", path="game")
+        inst = Instance(class_name=class_name, name=p.name,
+                        path=f"game.{class_name}.{p.name}", source=source,
+                        source_path=str(p))
+        inst.parent = root
+        root.children.append(inst)
+        return Place(path=str(p), root=root, instances=[inst],
+                     input_kind="script", script_role=role)
     try:
-        return load_place(p)
+        place = load_place(p)
     except PlaceParseError as exc:
         raise ScanError(str(exc)) from exc
+    place.input_kind = "place"
+    return place
 
 
-def scan_file(path: str | Path, *, budget_seconds: float | None = DEFAULT_TIME_BUDGET) -> dict:
+
+def scan_file(path: str | Path, *, budget_seconds: float | None = DEFAULT_TIME_BUDGET,
+              use_suppressions: bool = True) -> dict:
     try:
         place = load_input(path)
     except PlaceParseError as exc:
         raise ScanError(str(exc)) from exc
 
-    result: ScanResult = scan_place(place, budget_seconds=budget_seconds)
+    result: ScanResult = scan_place(place, budget_seconds=budget_seconds,
+                                    use_suppressions=use_suppressions)
     findings = [f.to_dict() for f in result.findings]
 
     counts = result.counts()
@@ -188,9 +240,20 @@ def scan_file(path: str | Path, *, budget_seconds: float | None = DEFAULT_TIME_B
     else:
         headline = f"No critical issues in {cov['scripts_scanned']} scripts"
 
+    sources = {inst.path: inst.source_path for inst in place.instances if inst.source_path}
+    input_meta = {"kind": place.input_kind}
+    if place.input_kind == "script":
+        input_meta["reachability"] = (
+            f"{place.script_role} (inferred from filename)"
+            if place.script_role else "not determined"
+        )
+        input_meta["note"] = SCRIPT_ROLE_NOTE
+
     return {
         "replay_id": _replay_id(place, findings),
         "kind": "scan",
+        "input": input_meta,
+        "sources": sources,
         "engine": ENGINE,
         "engine_version": ENGINE_VERSION,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -201,6 +264,10 @@ def scan_file(path: str | Path, *, budget_seconds: float | None = DEFAULT_TIME_B
         "coverage": {**result.coverage,
                      "time_budget_seconds": budget_seconds},
         "findings": findings,
+        "suppressions": {
+            "suppressed": result.suppressed,
+            "invalid": result.invalid_suppressions,
+        },
         # Honesty flag. Static analysis reports code patterns, not demonstrated
         # exploits. Nothing here is "confirmed" until it is executed and recorded.
         "provenance": {

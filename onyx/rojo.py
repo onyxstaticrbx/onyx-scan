@@ -270,6 +270,7 @@ class _Builder:
             return
         inst = self._new(name, cls, parent)
         inst.source = source
+        inst.source_path = self._rel(path)
 
     def _init_file(self, directory: Path) -> Path | None:
         for name in _INIT_NAMES:
@@ -301,6 +302,7 @@ class _Builder:
             source = self._read_source(init, where) if inferred is not None else None
             if source is not None:
                 inst.source = source
+                inst.source_path = self._rel(init)
         # Deterministic order: sort names, not raw directory order.
         entries = list(os.scandir(directory))
         entries.sort(key=lambda e: e.name)

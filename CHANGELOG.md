@@ -4,7 +4,52 @@ Notable changes to `onyx-scan`. The version in each heading matches the `version
 `pyproject.toml`, the `MEASURED_AS_OF` label in `onyx/finding_help.py`, and the footer printed by
 the scanner.
 
-## 0.3.0 (unreleased)
+## 0.3.1 (unreleased)
+
+Distribution and adoption release. No detection change: the rule ids, findings and the
+0.2.2 precision labels are unchanged (`MEASURED_AS_OF` stays `onyx-scan 0.2.2`), and the
+506-place differential against 0.3.0 reports zero differences. What changes is how the tool
+fits into a repository and a CI job.
+
+- Single-script mode: `onyx scan path/to/file.lua` (or `.luau`) works without a place file.
+  The report says `input_kind: script`, that there is no place tree and that remote
+  reachability is therefore not determined (or inferred from a `.server.lua`/`.client.lua`
+  filename); unresolved requires still count as unresolved, and `onyx verify` refuses a lone
+  script instead of pretending it can execute it.
+- Inline suppressions: `-- onyx:suppress ONYX-L001 reason: <why>` is a comment-aware pass
+  over the source, not a regex. It silences only the rule named, only on the finding's line
+  or the line above. Suppressed findings stay counted and JSON marks `suppressed: true`;
+  invalid directives (missing reason, unknown rule) suppress nothing and are reported as
+  findings; `--no-suppressions` audits the code as written and `--audit-suppressions` lists
+  every suppression in effect.
+- GitHub annotations: `--format github` emits `::error` for claims and `::warning` for leads,
+  with GitHub's documented escaping and a 10-per-step cap (the rest are summarized in one
+  notice). Lines that are not annotations are neutralized when the scanner runs under a
+  runner, so a hostile place file cannot forge a workflow command.
+- SARIF: `--format sarif` emits SARIF 2.1.0 with stable fingerprints (rule + path + snippet,
+  not line). Generating it is local and free; uploading it to GitHub code scanning is free
+  on public repositories only, and private repositories need GitHub Code Security. `onyx init`
+  does not add an upload step by default, and the README says exactly that.
+- Grouped unresolved summary: the human report prints "could not trace N require(s)" with the
+  top shapes and a one-line reason each; the full table stays in `--json coverage`. The
+  output contains no price, upsell or "upgrade" wording.
+- `onyx init`: writes `.github/workflows/onyx.yml` and `.onyx-baseline.json`, dry-run by
+  default, never overwrites without `--force`, pins `onyx-scan==<version>`, keeps
+  `contents: read` only, and pins both actions to commit SHAs resolved from their GitHub tags
+  at build time. It makes no network calls. The baseline is printed as "N findings recorded
+  as known, not fixed."
+- `onyx report-wrong`: writes a local markdown file shaped for the public "wrong finding"
+  issue template (rule id, path:line, engine version, one sentence), prints the exact
+  preview, includes no code snippet unless `--include-snippet` is passed, and makes no
+  network call.
+- `tools/check_artifacts.py` now fails when `dist/` holds more than one wheel or more than
+  one sdist instead of silently checking the first match, so a stale artifact cannot hide a
+  broken one.
+- CI: the Linux and Windows gates now run the new commands and check the README's documented
+  examples, including single-script mode, annotations, SARIF, suppressions, `init` and
+  `report-wrong`.
+
+## 0.3.0
 
 Rojo project input, a pure-Python Luau AST parser, and resolved cross-file require
 support. Existing rule ids stay the same; the new cross-file shape is L001 when a
