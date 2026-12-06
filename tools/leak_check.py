@@ -40,13 +40,16 @@ PUBLIC_HANDLE = "onyxstaticrbx"
 
 #: generic long-hex (32, 40, 64 chars - sha1/sha256 and similar digests)
 LONG_HASH = re.compile(r"\b[0-9a-f]{32,}\b")
-#: Public upstream commit ids, not private hashes: the two GitHub action pins written by
-#: `onyx init` (onyx/initcmd.py) are public SHAs from actions/checkout and
-#: actions/setup-python. They are allow-listed by value so an unrelated 40-hex string in
-#: any other file is still reported.
+#: Public upstream commit ids, not private hashes: the four Node-24 GitHub action pins
+#: used by this repository and written by `onyx init` (onyx/initcmd.py) for two of them
+#: are public SHAs from actions/checkout, actions/setup-python, actions/upload-artifact
+#: and actions/download-artifact. They are allow-listed by value so an unrelated
+#: 40-hex string in any other file is still reported.
 ALLOWED_HASHES = frozenset({
     "3d3c42e5aac5ba805825da76410c181273ba90b1",
     "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+    "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "9000827ccba6bdab643e8b6fd33ac0654aef8333",
 })
 #: bytes that make a file non-text; a file with NUL is not scanned as text
 NUL = b"\x00"

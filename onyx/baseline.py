@@ -71,15 +71,17 @@ def write(path: str | Path, findings: list[dict]) -> dict:
 
 
 def load(path: str | Path) -> dict:
+    from .output import public_path
+
     file = Path(path)
     if not file.exists():
         return {"version": VERSION, "count": 0, "entries": []}
     try:
         payload = json.loads(file.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise ValueError(f"{file}: invalid JSON ({exc.msg}) at line {exc.lineno}") from exc
+        raise ValueError(f"{public_path(file)}: invalid JSON ({exc.msg}) at line {exc.lineno}") from exc
     if payload.get("version") != VERSION:
-        raise ValueError(f"{file}: unsupported baseline version {payload.get('version')}")
+        raise ValueError(f"{public_path(file)}: unsupported baseline version {payload.get('version')}")
     return payload
 
 

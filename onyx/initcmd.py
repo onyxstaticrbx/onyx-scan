@@ -34,6 +34,8 @@ import shlex
 import sys
 from pathlib import Path
 
+from .output import count as plural_count, public_path
+
 #: Action SHAs pinned by this release, resolved from the tags named beside them.
 #:
 #: Verification transcript for this pin set (2026-11-29):
@@ -183,11 +185,11 @@ def relative_place(place: str, target: str | Path) -> str:
         prefix = target_cmp + "/"
     if not resolved_cmp.startswith(prefix):
         raise ValueError(f"--place {raw!r} is outside the target directory "
-                         f"({target_norm}); the workflow must use a path inside it")
+                         f"({public_path(target_norm)}); the workflow must use a path inside it")
     relative = resolved[len(target_norm) + (0 if target_norm.endswith("/") else 1):]
     if not relative or relative.startswith("../") or relative == ".." or "\\" in relative:
         raise ValueError(f"--place {raw!r} is outside the target directory "
-                         f"({target_norm}); the workflow must use a path inside it")
+                         f"({public_path(target_norm)}); the workflow must use a path inside it")
     return relative
 
 
@@ -202,13 +204,13 @@ def resolve_place(target: str | Path, place: str) -> tuple[Path, str]:
     try:
         target_abs = target_path.resolve()
     except (OSError, RuntimeError) as exc:
-        raise ValueError(f"could not resolve the target directory: {exc}") from exc
+        raise ValueError(f"could not resolve the target directory: {exc.strerror or type(exc).__name__}") from exc
     relative = relative_place(place, str(target_abs))
     candidate = target_abs if relative == "." else target_abs / relative
     try:
         resolved = candidate.resolve()
     except (OSError, RuntimeError) as exc:
-        raise ValueError(f"could not resolve --place {relative!r}: {exc}") from exc
+        raise ValueError(f"could not resolve --place {relative!r}: {exc.strerror or type(exc).__name__}") from exc
     try:
         common = os.path.commonpath([str(resolved), str(target_abs)])
     except ValueError as exc:
@@ -216,7 +218,7 @@ def resolve_place(target: str | Path, place: str) -> tuple[Path, str]:
                          "directory") from exc
     if os.path.normcase(common) != os.path.normcase(str(target_abs)):
         raise ValueError(f"--place {relative!r} resolves outside the target directory "
-                         f"({target_abs}); the workflow must use a path inside it")
+                         f"({public_path(target_abs)}); the workflow must use a path inside it")
     # Scan the candidate (link name included), not the resolved target: the workflow and
     # the baseline must describe the same path the CI command will see. Symlink escape
     # was already rejected above; a link that stays inside is safe and useful.
@@ -271,9 +273,17 @@ jobs:
 def _refuse_symlink(path: Path, label: str) -> str | None:
     """Never write through a symlink: a stranger's repo could redirect the write."""
     if path.is_symlink():
-        return (f"error: {label} is a symlink ({path}); refusing to write through it. "
+        return (f"error: {label} is a symlink ({public_path(path)}); refusing to write through it. "
                 f"Remove the link and re-run `onyx init --write` yourself.")
     return None
+
+
+def _display(path: Path, target: Path) -> str:
+    """Print generated-file paths relative to the target, never the user's absolute path."""
+    try:
+        return path.resolve().relative_to(target.resolve()).as_posix()
+    except (OSError, ValueError):
+        return public_path(path)
 
 
 def _scan(place: str) -> list[dict]:
@@ -287,14 +297,14 @@ def _scan(place: str) -> list[dict]:
 def _print_plan(target: Path, workflow: Path, baseline: Path, place: str, version: str,
                 findings: list[dict], out=sys.stdout) -> None:
     print("\n  Onyx init — dry run (nothing written yet)", file=out)
-    print(f"  target   {workflow}", file=out)
-    print(f"           {baseline}", file=out)
+    print(f"  target   {_display(workflow, target)}", file=out)
+    print(f"           {_display(baseline, target)}", file=out)
     print(f"  place    {place}", file=out)
     print(f"  version  onyx-scan=={version}", file=out)
     print("  pins     " + ", ".join(
         f"{pin['action']}@{pin['sha']}  # {pin['tag']}" for pin in ACTION_PINS.values()),
         file=out)
-    print(f"  baseline {len(findings)} finding(s) recorded as known, not fixed", file=out)
+    print(f"  baseline {plural_count(len(findings), 'finding')} recorded as known, not fixed", file=out)
     print("  network  this command makes no network calls; `onyx scan` itself never calls out",
           file=out)
     print("  sarif    no upload step by default (code-scanning upload is paid on private repos)",
@@ -308,10 +318,10 @@ def _print_plan(target: Path, workflow: Path, baseline: Path, place: str, versio
 
 
 def _print_written(workflow: Path, baseline: Path, version: str, count: int,
-                   out=sys.stdout) -> None:
-    print(f"\n  wrote {workflow}", file=out)
-    print(f"  wrote {baseline}", file=out)
-    print(f"  {count} finding(s) recorded as known, not fixed", file=out)
+                   target: Path, out=sys.stdout) -> None:
+    print(f"\n  wrote {_display(workflow, target)}", file=out)
+    print(f"  wrote {_display(baseline, target)}", file=out)
+    print(f"  {plural_count(count, 'finding')} recorded as known, not fixed", file=out)
     print(f"  pinned onyx-scan=={version}; actions pinned by SHA from verified GitHub tags",
           file=out)
     print("  no network calls were made by `onyx init`", file=out)
@@ -323,10 +333,10 @@ def init(target: str | Path = ".", *, place: str = ".", write: bool = False,
     """Run the command. Returns a process exit code (0 = dry run or written, 1 = refused)."""
     target_path = Path(target)
     if target_path.is_file():
-        print(f"error: {target_path} is a file, not a project directory", file=err)
+        print(f"error: {public_path(target_path)} is a file, not a project directory", file=err)
         return 1
     if target_path.is_symlink():
-        print(f"error: {target_path} is a symlink; refusing to write into it", file=err)
+        print(f"error: {public_path(target_path)} is a symlink; refusing to write into it", file=err)
         return 1
     try:
         safe_place = validate_place(place)
@@ -345,7 +355,7 @@ def init(target: str | Path = ".", *, place: str = ".", write: bool = False,
     for label, path in ((".github", target_path / ".github"),
                         ("workflows directory", target_path / ".github" / "workflows")):
         if path.is_symlink():
-            print(f"error: {label} ({path}) is a symlink; refusing to write through it",
+            print(f"error: {label} ({_display(path, target_path)}) is a symlink; refusing to write through it",
                   file=err)
             return 1
 
@@ -366,10 +376,11 @@ def init(target: str | Path = ".", *, place: str = ".", write: bool = False,
     existing = [path for path in (workflow, baseline) if path.exists()]
     if existing and not force:
         print("error: refusing to overwrite without --force: "
-              + ", ".join(str(path) for path in existing), file=err)
+              + ", ".join(_display(path, target_path) for path in existing), file=err)
         return 1
     if existing:
-        print("  overwriting: " + ", ".join(str(path) for path in existing), file=out)
+        print("  overwriting: " + ", ".join(_display(path, target_path) for path in existing),
+              file=out)
     # The baseline writer lives in baseline.py and must be used for its exact format.
     from . import baseline as baseline_mod
 
@@ -382,5 +393,5 @@ def init(target: str | Path = ".", *, place: str = ".", write: bool = False,
         print("       fix the path/permission and re-run; a partial file may exist",
               file=err)
         return 1
-    _print_written(workflow, baseline, version, len(findings), out=out)
+    _print_written(workflow, baseline, version, len(findings), target_path, out=out)
     return 0

@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from .output import public_path
 
 from .rules import SEVERITY_ORDER
 
@@ -124,7 +125,7 @@ def load(path: str | Path | None = None) -> dict:
     try:
         raw = json.loads(file.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise PolicyError(f"{file}: invalid JSON ({exc.msg}) at line {exc.lineno}") from exc
+        raise PolicyError(f"{public_path(file)}: invalid JSON ({exc.msg}) at line {exc.lineno}") from exc
     return validate(raw)
 
 

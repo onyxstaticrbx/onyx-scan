@@ -25,6 +25,8 @@ from .place import (
     PlaceParseError,
 )
 
+from .output import public_path
+
 #: Project JSON is small; a huge one is not a project.
 MAX_PROJECT_BYTES = 2 * 1024 * 1024
 #: Files we will inspect in one project. A real game is far below this.
@@ -61,6 +63,7 @@ class RojoCoverage:
     """
 
     project: str = ""
+    input_kind: str = "rojo"
     files_seen: int = 0
     files_read: int = 0
     scripts_read: int = 0
@@ -83,7 +86,7 @@ class RojoCoverage:
 
     def as_dict(self) -> dict:
         return {
-            "input": "rojo",
+            "input": self.input_kind,
             "project": self.project,
             "files_seen": self.files_seen,
             "files_read": self.files_read,
@@ -94,6 +97,38 @@ class RojoCoverage:
             "unsupported": list(self.unsupported),
             "total_source_bytes": self.total_source_bytes,
         }
+
+
+def _os_reason(exc: OSError) -> str:
+    """Exception text without the absolute path a hostile filesystem error may carry."""
+    return str(getattr(exc, "strerror", None) or type(exc).__name__)
+
+
+#: Windows reparse-point attribute. ``os.path.isjunction`` only exists in Python 3.12+;
+#: on 3.10/3.11 this attribute is the conservative fallback (any reparse point is skipped).
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _path_is_link(path: Path) -> bool:
+    """True for a symlink, Windows junction or other Windows reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None:
+            return bool(isjunction(path))
+        if os.name == "nt":
+            attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+            return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+        return False
+    except OSError:
+        return False
+
+
+def _entry_is_link(entry) -> bool:
+    """True for a symlink or a Windows junction. Junctions are reparse points, not
+    symlinks, so Path.is_symlink() alone would follow one out of the requested tree."""
+    return _path_is_link(Path(entry.path))
 
 
 def _instance_name(path: Path) -> str:
@@ -143,9 +178,12 @@ class _Builder:
         self.project_root = project_root
         self.root = Instance(class_name="DataModel", name="game", path="game")
         self.instances: list[Instance] = [self.root]
-        self.coverage = RojoCoverage(project=str(project_file))
+        self.coverage = RojoCoverage(project=public_path(project_file))
         self._seen_files: set[Path] = set()
         self._json_path_cache: dict[str, Path] = {}
+        #: Plain directory mode changes only what is safe to skip vs fatal, and whether
+        #: init files apply at every directory level. Engine rules see the same tree.
+        self.plain = False
 
     # -- path safety -----------------------------------------------------
 
@@ -153,7 +191,7 @@ class _Builder:
         try:
             resolved = target.resolve()
         except OSError as exc:
-            raise RojoError(f"cannot resolve {target}: {exc}") from exc
+            raise RojoError(f"cannot resolve {public_path(target)}: {_os_reason(exc)}") from exc
         try:
             resolved.relative_to(self.project_root)
         except ValueError:
@@ -168,7 +206,7 @@ class _Builder:
             raise RojoError(f"{where}: $path {raw!r} is absolute; only project-relative paths are allowed")
         target = self.project_root / raw
         if not self._within(target):
-            raise RojoError(f"{where}: $path {raw!r} escapes the project root {self.project_root}")
+            raise RojoError(f"{where}: $path {raw!r} escapes the project root {public_path(self.project_root)}")
         if target.is_symlink():
             raise RojoError(f"{where}: $path {raw!r} is a symlink; symlinks are not followed")
         if not target.exists():
@@ -176,10 +214,17 @@ class _Builder:
         return target
 
     def _rel(self, path: Path) -> str:
+        """A source path relative to the input root, always with forward slashes.
+
+        ``str(relative_to(...))`` uses the host separator: on Windows it emits
+        ``src\\main.lua`` while Linux emits ``src/main.lua``. Those strings reach JSON,
+        SARIF, annotations and coverage; a backslash there breaks baseline matching and
+        annotations on a different host. ``as_posix()`` is the one representation.
+        """
         try:
-            return str(path.relative_to(self.project_root))
+            return path.relative_to(self.project_root).as_posix()
         except ValueError:
-            return str(path)
+            return public_path(path)
 
     # -- coverage/caps --------------------------------------------------
 
@@ -195,16 +240,30 @@ class _Builder:
         try:
             st = path.stat()
         except OSError as exc:
-            self.coverage.skip(self._rel(path), f"cannot stat: {exc}", script=True)
+            self.coverage.skip(self._rel(path), f"cannot stat: {_os_reason(exc)}", script=True)
             return None
         if st.st_size == 0:
             return ""
         if st.st_size > MAX_FILE_BYTES:
+            if self.plain:
+                self.coverage.skip(
+                    self._rel(path),
+                    f"over per-file size cap ({MAX_FILE_BYTES / 1024 / 1024:.0f} MB)",
+                    script=True,
+                )
+                return None
             raise RojoError(
                 f"{where}: {self._rel(path)} is {st.st_size / 1024 / 1024:.1f} MB; "
                 f"the per-file limit is {MAX_FILE_BYTES / 1024 / 1024:.0f} MB"
             )
         if self.coverage.total_source_bytes + st.st_size > MAX_TOTAL_SOURCE:
+            if self.plain:
+                self.coverage.skip(
+                    self._rel(path),
+                    f"over total source cap ({MAX_TOTAL_SOURCE / 1024 / 1024:.0f} MB)",
+                    script=True,
+                )
+                return None
             raise RojoError(
                 f"the project's scripts total more than {MAX_TOTAL_SOURCE / 1024 / 1024:.0f} MB; "
                 "refusing to scan"
@@ -212,13 +271,18 @@ class _Builder:
         try:
             data = path.read_bytes()
         except OSError as exc:
-            self.coverage.skip(self._rel(path), f"cannot read: {exc}", script=True)
+            self.coverage.skip(self._rel(path), f"cannot read: {_os_reason(exc)}", script=True)
+            return None
+        if self.plain and b"\x00" in data:
+            self.coverage.skip(self._rel(path), "binary content in a .lua/.luau file", script=True)
             return None
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             self.coverage.skip(self._rel(path), f"not UTF-8: {exc}", script=True)
             return None
+        if self.plain and text.startswith("\ufeff"):
+            text = text[1:]
         self.coverage.files_read += 1
         self.coverage.scripts_read += 1
         self.coverage.total_source_bytes += len(data)
@@ -282,8 +346,14 @@ class _Builder:
     # -- directory tree -------------------------------------------------
 
     def _fill_dir(self, inst: Instance, directory: Path, depth: int,
-                  where: str, *, is_node: bool = False) -> None:
+                  where: str, *, is_node: bool = False, plain: bool = False) -> None:
         if depth > MAX_PROJECT_DEPTH:
+            if self.plain:
+                self.coverage.skip(
+                    self._rel(directory),
+                    f"directory nesting is deeper than {MAX_PROJECT_DEPTH} levels",
+                )
+                return
             raise RojoError(f"{where}: project nesting is deeper than {MAX_PROJECT_DEPTH} levels")
         init = self._init_file(directory) if is_node else None
         if init is not None:
@@ -310,8 +380,8 @@ class _Builder:
             rel = self._rel(Path(entry.path))
             if entry.name in _INIT_NAMES or entry.name.endswith(".meta.json"):
                 continue
-            if entry.is_symlink():
-                self.coverage.skip(rel, "symlink", script=bool(_script_class(Path(entry.path)))
+            if _entry_is_link(entry):
+                self.coverage.skip(rel, "symlink or junction", script=bool(_script_class(Path(entry.path)))
                                   or entry.name in _INIT_NAMES)
                 continue
             if entry.name == "default.project.json":
@@ -321,7 +391,11 @@ class _Builder:
                 continue
             if entry.is_dir(follow_symlinks=False):
                 child = self._new(entry.name, "Folder", inst)
-                self._fill_dir(child, Path(entry.path), depth + 1, f"{where}/{entry.name}")
+                # A plain script directory is a directory tree all the way down, so
+                # init.lua/init.luau folder semantics apply at every level. Rojo keeps
+                # its established behaviour (only explicit $path nodes are nodes).
+                self._fill_dir(child, Path(entry.path), depth + 1, f"{where}/{entry.name}",
+                               is_node=plain, plain=plain)
             elif entry.is_file(follow_symlinks=False):
                 cls = _script_class(Path(entry.path))
                 if cls is None:
@@ -401,10 +475,34 @@ class _Builder:
 
     # -- top-level ------------------------------------------------------
 
+    def build_directory(self, directory: Path) -> Place:
+        """Load a plain directory of Luau scripts, with no project file.
+
+        The directory is mapped to a folder tree under the DataModel: each directory is
+        a Folder, each source file is a script/module instance, and init.lua/init.luau
+        promote the containing folder to a module instance (the Rojo convention). This
+        is enough for *provable* script.Parent paths; service classes are not guessed,
+        because a plain directory does not declare them.
+        """
+        self.plain = True
+        self._fill_dir(self.root, directory, 0, "tree", is_node=True, plain=True)
+        if not any(inst.is_script and inst.source is not None for inst in self.instances):
+            raise RojoError(
+                f"no .lua/.luau scripts found in {public_path(directory)}; pass a script directory "
+                "or a Rojo project directory"
+            )
+        return Place(
+            path=public_path(directory),
+            root=self.root,
+            instances=self.instances,
+            coverage=self.coverage.as_dict(),
+            input_kind="directory",
+        )
+
     def build(self, data: dict) -> Place:
         tree = data.get("tree")
         if not isinstance(tree, dict):
-            raise RojoError(f"{self.project_file}: missing or invalid 'tree' object")
+            raise RojoError(f"{public_path(self.project_file)}: missing or invalid 'tree' object")
         root_spec = tree
         root_class = root_spec.get("$className")
         if root_class is not None and root_class != "DataModel":
@@ -415,7 +513,7 @@ class _Builder:
         # Ensure no duplicate top-level service names? _json_node appends; a malformed
         # project with two identical keys cannot exist in JSON parsing.
         return Place(
-            path=str(self.project_file),
+            path=public_path(self.project_file),
             root=self.root,
             instances=self.instances,
             coverage=self.coverage.as_dict(),
@@ -437,24 +535,24 @@ def load_rojo_project(path: str | Path) -> Place:
         root = p.parent
     else:
         raise RojoError(
-            f"{p} is not a Rojo directory or .project.json file. Pass a directory with "
+            f"{public_path(p)} is not a Rojo directory or .project.json file. Pass a directory with "
             "default.project.json, or save the place as .rbxlx."
         )
 
     if project.is_symlink():
-        raise RojoError(f"{project} is a symlink; refusing to follow it")
+        raise RojoError(f"{public_path(project)} is a symlink; refusing to follow it")
     if not project.is_file():
-        raise RojoError(f"{p} does not contain default.project.json")
+        raise RojoError(f"{public_path(p)} does not contain default.project.json")
     if project.stat().st_size > MAX_PROJECT_BYTES:
         raise RojoError(
-            f"{project.name} is {project.stat().st_size / 1024 / 1024:.1f} MB; "
+            f"{public_path(project)} is {project.stat().st_size / 1024 / 1024:.1f} MB; "
             f"the project file limit is {MAX_PROJECT_BYTES / 1024 / 1024:.0f} MB"
         )
     try:
         raw = project.read_text(encoding="utf-8")
         data = json.loads(raw)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise RojoError(f"cannot read {project.name}: {exc}") from exc
+        raise RojoError(f"cannot read {project.name}: {_os_reason(exc)}") from exc
     if not isinstance(data, dict):
         raise RojoError(f"{project.name} is not a JSON object")
 
@@ -464,7 +562,33 @@ def load_rojo_project(path: str | Path) -> Place:
     except RojoError:
         raise
     except OSError as exc:
-        raise RojoError(f"cannot read the project tree: {exc}") from exc
+        raise RojoError(f"cannot read the project tree: {_os_reason(exc)}") from exc
+
+
+def load_script_directory(path: str | Path) -> Place:
+    """Load a plain directory of .lua/.luau scripts, with no place or project file.
+
+    This is the input kind for the common real-world layout: a repository with a ``src``
+    tree of Luau files but no ``default.project.json``. It never executes anything; the
+    walk skips symlinks/junctions, applies the same file/total/depth caps as Rojo, and
+    reports every skipped file in coverage rather than silently dropping it.
+    """
+    p = Path(path)
+    if _path_is_link(p):
+        raise RojoError(f"{public_path(p)} is a symlink or junction; refusing to follow it")
+    if not p.is_dir():
+        raise RojoError(f"{public_path(p)} is not a directory")
+    builder = _Builder(p, p.resolve())
+    builder.coverage.input_kind = "directory"
+    # Do not print the user's absolute folder in coverage/annotations. The scan itself
+    # still uses the resolved directory; only the public label is repository-relative.
+    builder.coverage.project = "."
+    try:
+        return builder.build_directory(p.resolve())
+    except RojoError:
+        raise
+    except OSError as exc:
+        raise RojoError(f"cannot read the script directory: {_os_reason(exc)}") from exc
 
 
 def is_rojo_project(path: str | Path) -> bool:

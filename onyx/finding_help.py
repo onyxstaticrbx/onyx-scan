@@ -96,6 +96,8 @@ CHECK: dict[str, str] = {
     "ONYX-L020": "Nothing to verify: this note only says the script reflects on its own environment.",
     "ONYX-L021": "Nothing to verify in the place itself: ask what the loaded code is and who "
                  "maintains it.",
+    "ONYX-S001": "Nothing to verify: this comment suppressed nothing. Fix the rule id, add the "
+                 "missing reason, or delete the comment; it has no effect today.",
 }
 
 #: What the assistant must decide. The rule cannot decide game policy; the prompt asks for it.

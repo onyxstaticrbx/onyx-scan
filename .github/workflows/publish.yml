@@ -9,6 +9,8 @@
 #   GitHub -> repo Settings -> Environments -> create `pypi` (no secrets needed)
 # This workflow is manual-only by design: a published GitHub Release does not publish to PyPI.
 # Publish from Actions -> publish -> Run workflow on `main`.
+# Actions are pinned by the full commit SHA resolved from the upstream tag named in the
+# trailing comment.
 name: publish
 
 on:
@@ -21,10 +23,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Check the version, the README pin and the action pins
+        # Same check as the test jobs: a stale generated pin or version must fail before
+        # a release artifact is built, not after the publish button is pressed.
+        run: python tools/check_version.py
       - name: Build sdist and wheel
         run: |
           python -m pip install --upgrade build
@@ -34,7 +40,7 @@ jobs:
         # A module added to the package but not to the allowlist fails on the pull request,
         # not here, after the release button has been pressed.
         run: python tools/check_artifacts.py dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist
           path: dist/
@@ -46,8 +52,12 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: dist
           path: dist/
+      # pypa/gh-action-pypi-publish is a Docker action, not a Node action: it has no Node
+      # runtime, so the Node-24 action bump does not apply to it and it stays on its
+      # release/v1 branch. (Trusted Publishing uses the OIDC token from the `pypi`
+      # environment below; the reviewer gate on that environment is unchanged.)
       - uses: pypa/gh-action-pypi-publish@release/v1
