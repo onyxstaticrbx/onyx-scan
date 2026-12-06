@@ -19,6 +19,7 @@ from pathlib import Path
 
 from . import sandbox
 from .place import Instance, Place, load_place
+from .output import public_path
 from .rules import SEVERITY_ORDER, scan_place
 
 LUAU_DIR = Path(__file__).resolve().parent / "luau"
@@ -925,9 +926,9 @@ def to_report(result: VerifyResult, scan_report: dict, place_path: str) -> dict:
         "replay_id": scan_report.get("replay_id", ""),
         "kind": "verification",
         "engine": "onyx-static+emulator",
-        "engine_version": "0.3.1",
+        "engine_version": "0.3.2",
         "language": "luau",
-        "place_file": place_path,
+        "place_file": public_path(place_path),
         "executed": result.executed,
         "luau": result.luau,
         "skipped_scripts": list(result.skipped_scripts),

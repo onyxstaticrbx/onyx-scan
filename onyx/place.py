@@ -18,6 +18,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .output import public_path
+
 #: Limits for a file we did not write. A place file is untrusted input: it arrives
 #: from a third party, a forum, or an API request. Every one of these bounds exists
 #: because something below is superlinear or recursive without it.
@@ -172,8 +174,10 @@ class Place:
         return None
 
     def summary(self) -> dict:
+        from .output import public_path
+
         return {
-            "path": self.path,
+            "path": public_path(self.path),
             "instances": len(self.instances),
             "scripts": len(self.scripts),
             "client_scripts": sum(1 for s in self.scripts if s.is_client),
@@ -228,9 +232,9 @@ def load_place(path: str | Path) -> Place:
     p = Path(path)
     suffix = p.suffix.lower()
     if not p.exists():
-        raise PlaceParseError(f"file not found: {p}")
+        raise PlaceParseError(f"file not found: {public_path(p)}")
     if not p.is_file():
-        raise PlaceParseError(f"not a file: {p}")
+        raise PlaceParseError(f"not a file: {public_path(p)}")
 
     size = p.stat().st_size
     if size == 0:
@@ -317,4 +321,4 @@ def load_place(path: str | Path) -> Place:
                 f"{MAX_SOURCE_TOTAL / 1024 / 1024:.0f} MB; refusing to scan"
             )
 
-    return Place(path=str(p), root=root, instances=flat)
+    return Place(path=public_path(p), root=root, instances=flat)

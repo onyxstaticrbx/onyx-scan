@@ -1,0 +1,44 @@
+# Informational macOS job. This is NOT a release gate and never a required check.
+#
+# The publish workflow is Linux-only, README-PYPI.md documents `onyx verify` as untested on
+# macOS, and this job makes no claim that release gating is verified on macOS. It exists so
+# the commands macOS users do run (scan, init, report formats, plain-directory input) stay
+# honest on macos-latest. `continue-on-error: true` keeps a macOS-only failure visible in
+# this run's summary without failing the workflow or blocking a merge; a real macOS
+# regression should be fixed and then promoted out of this informational job deliberately.
+# Actions are pinned by the full commit SHA resolved from the upstream tag in the comment.
+name: test-macos (informational)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macos-latest · Python 3.12 (informational, never a release gate)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - name: State the scope of this job
+        run: |
+          echo "::notice title=Informational macOS job::Not a release gate. The publish workflow is Linux-only and README-PYPI.md documents onyx verify as untested on macOS. This job only checks that the documented scan/init/report commands also run on macOS. continue-on-error is on, so a macOS-only failure is reported in this run's summary but does not block anything."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check the version, the README pin and the action pins
+        run: python tools/check_version.py
+      - name: Install the package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+      - name: Run the commands the README documents (macOS, informational)
+        # The same shared stdlib script that test-linux and test-windows run. It prints every
+        # command, asserts exit codes and output, and covers the plain-directory input kind;
+        # it does not run `onyx verify` against a place file, which README marks untested here.
+        run: python tools/readme_commands.py

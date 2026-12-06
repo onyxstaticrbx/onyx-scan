@@ -23,6 +23,7 @@ from pathlib import Path
 from . import baseline as baseline_mod
 from . import sandbox
 from . import finding_help
+from .output import count, public_path
 from . import policy as policy_mod
 from . import rules as rules_mod
 from .scan import ENGINE_VERSION, ScanError, is_script_path, scan_file
@@ -48,9 +49,10 @@ def _coverage_notes(report: dict) -> list[str]:
     if skipped:
         reasons = source.get("skipped") or []
         if reasons:
-            notes.append(f"{skipped} source file(s) skipped: " + "; ".join(reasons[:3]))
+            notes.append(f"{count(skipped, 'source file')} skipped: "
+                         + "; ".join(reasons[:3]))
         else:
-            notes.append(f"{skipped} source file(s) skipped — see coverage JSON")
+            notes.append(f"{count(skipped, 'source file')} skipped — see coverage JSON")
     unsupported = source.get("unsupported") or []
     if unsupported:
         notes.append(f"{len(unsupported)} unsupported project feature(s): "
@@ -60,14 +62,15 @@ def _coverage_notes(report: dict) -> list[str]:
         notes.append(f"{failures} script(s) fell back to the token parser")
     unresolved = int(cov.get("require_unresolved") or 0)
     if unresolved:
-        notes.append(f"{unresolved} require reference(s) unresolved")
+        notes.append(f"{count(unresolved, 'require reference')} unresolved")
     analysis_error = cov.get("module_analysis_error")
     if analysis_error:
         notes.append(f"module analysis failed ({analysis_error}); cross-file paths were not checked")
     if cov.get("time_budget_exceeded"):
         notes.append(
             f"time budget {cov.get('time_budget_seconds', 120):g}s exceeded; "
-            f"{int(cov.get('scripts_not_analyzed') or 0)} script(s) not analyzed — the result is partial"
+            f"{count(int(cov.get('scripts_not_analyzed') or 0), 'script')} not analyzed "
+            "— the result is partial"
         )
     return notes
 
@@ -77,10 +80,13 @@ def _print_human(report: dict) -> None:
     place = report["place"]
     cov = report["coverage"]
     print(
-        f"  {place['scripts']} scripts · {cov['lines_scanned']:,} lines · "
-        f"{place['client_reachable_remotes']} client-reachable remotes"
+        f"  {count(place['scripts'], 'script')} · {count(cov['lines_scanned'], 'line')} · "
+        f"{count(place['client_reachable_remotes'], 'client-reachable remote')}"
     )
     input_meta = report.get("input") or {}
+    if input_meta.get("kind") == "directory":
+        print(f"  directory scan · reachability {input_meta.get('reachability', 'not determined')} "
+              f"— no place tree; unresolved requires still count as unresolved")
     if input_meta.get("kind") == "script":
         print(f"  standalone script · reachability {input_meta.get('reachability', 'not determined')} "
               f"— no place tree; unresolved requires still count as unresolved")
@@ -186,16 +192,21 @@ def _scan(args) -> int:
         candidates = applied["findings"]
         baseline_path = Path(args.baseline_path) if args.baseline_path else Path(".onyx-baseline.json")
         if baseline_path.exists() or args.fail_on_new:
-            known = baseline_mod.known_set(baseline_mod.load(baseline_path))
+            try:
+                known = baseline_mod.known_set(baseline_mod.load(baseline_path))
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
             split = baseline_mod.split(candidates, known)
             if args.fail_on_new:
                 candidates = split["new"]
             if not args.quiet:
                 print(f"  baseline: {split['known_count']} known · {split['new_count']} new"
-                      f"  ({baseline_path})")
+                      f"  ({public_path(baseline_path)})")
         failing = policy_mod.failing(policy, candidates)
         if failing:
-            print(f"  FAIL: {len(failing)} finding(s) at or above `{policy['fail_on']}`\n",
+            print(f"  FAIL: {count(len(failing), 'finding')} at or above "
+                  f"`{policy['fail_on']}`\n",
                   file=sys.stderr)
             for f in failing[:10]:
                 print(f"    {f['severity']:<8} {f['rule_id']}  {f['path']}:{f['line']}",
@@ -261,9 +272,9 @@ def _baseline(args) -> int:
         return 1
     out = Path(args.out) if args.out else Path(".onyx-baseline.json")
     payload = baseline_mod.write(out, report["findings"])
-    print(f"\n  baseline written · {payload['count']} finding(s) recorded as known, "
+    print(f"\n  baseline written · {count(payload['count'], 'finding')} recorded as known, "
           f"not fixed.")
-    print(f"  {out}\n")
+    print(f"  {public_path(out)}\n")
     print("  CI now fails only on findings that are not in this file.\n")
     return 0
 
@@ -284,9 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=f"onyx-scan {ENGINE_VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("scan", help="scan a place, a Rojo project, or a lone .lua/.luau script")
+    sp = sub.add_parser("scan", help="scan a place, a Rojo project, a script directory, or a lone .lua/.luau script")
     sp.add_argument("place", help="path to .rbxlx, .rbxmx, a Rojo project directory, a .project.json, "
-                                  "or a single .lua/.luau script (single-script mode)")
+                                  "a plain directory of .lua/.luau scripts, or a single .lua/.luau script")
     sp.add_argument("--json", dest="json_out", help="write raw report JSON here")
     sp.add_argument("--fail-on-critical", action="store_true", help="exit 2 if any critical found")
     sp.add_argument("--baseline", dest="baseline_path", default=None,
@@ -366,12 +377,12 @@ def _report_wrong(args) -> int:
         if args.rule not in rules_mod.RULE_IDS:
             print(f"error: {args.rule} is not a rule id this scanner can report", file=sys.stderr)
             return 1
-        print(f"error: {args.rule} was not reported for {args.place}"
+        print(f"error: {args.rule} was not reported for {public_path(args.place)}"
               + (f" at {args.path}:{args.line}" if args.path or args.line else ""),
               file=sys.stderr)
         return 1
     if len(findings) > 1:
-        print(f"error: {len(findings)} findings match {args.rule}; pass --path and/or --line "
+        print(f"error: {count(len(findings), 'finding')} match {args.rule}; pass --path and/or --line "
               f"to pick the one that was wrong:", file=sys.stderr)
         for finding in findings[:10]:
             print(f"  {finding.get('path')}:{finding.get('line')}", file=sys.stderr)
@@ -384,10 +395,11 @@ def _report_wrong(args) -> int:
         source_file=source_file, snippet=snippet)
     out = Path(args.out) if args.out else Path(report_wrong_mod.default_out_name(finding["rule_id"]))
     if out.is_symlink():
-        print(f"error: {out} is a symlink; refusing to write through it", file=sys.stderr)
+        print(f"error: {public_path(out)} is a symlink; refusing to write through it",
+              file=sys.stderr)
         return 1
     if out.exists() and not args.force:
-        print(f"error: {out} already exists; refusing to overwrite it without --force",
+        print(f"error: {public_path(out)} already exists; refusing to overwrite it without --force",
               file=sys.stderr)
         return 1
     try:
@@ -396,7 +408,7 @@ def _report_wrong(args) -> int:
     except OSError as exc:
         print(f"error: could not write {out}: {exc}", file=sys.stderr)
         return 1
-    print(f"\n  report written · {out}")
+    print(f"\n  report written · {public_path(out)}")
     print("  preview (byte-identical to the file; nothing was uploaded):")
     print("--- report ---")
     print(text, end="")

@@ -13,12 +13,53 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 
 from .baseline import fingerprint as _baseline_fingerprint
+from .finding_help import check_for as _check_for
 
 #: GitHub's documented practical limit per step (error + warning). Above it, the run keeps
 #: only the first N annotations and adds one notice that says how many were not emitted.
 MAX_ANNOTATIONS = 10
+
+
+def public_path(path: str | Path, *, base: str | Path | None = None) -> str:
+    """A path safe to print in JSON, annotations, reports, or terminal output.
+
+    The scanner is often run from a directory the user does not want named in a bug
+    report or a committed baseline. Absolute paths inside the working tree become
+    repository-relative POSIX paths; anything outside the tree keeps only its basename.
+    Relative input is preserved (normalized to forward slashes).
+    """
+    raw = str(path)
+    p = Path(raw)
+    if not p.is_absolute():
+        return raw.replace("\\", "/") or raw
+    root = Path(base) if base is not None else Path.cwd()
+    try:
+        rel = p.resolve().relative_to(root.resolve())
+        return rel.as_posix()
+    except (OSError, ValueError):
+        return p.name
+
+
+def check_text(finding: dict) -> str:
+    """The one human-facing check sentence for a finding.
+
+    `check` is attached by the CLI's _enrich step; raw report callers and library users
+    get the same text from finding_help. Keeping this in one function is why the human
+    output, annotations and SARIF cannot drift apart.
+    """
+    value = finding.get("check")
+    if value is None:
+        value = _check_for(str(finding.get("rule_id") or ""))
+    return str(value or "").strip()
+
+
+def count(n: int, singular: str, plural: str | None = None) -> str:
+    """`1 script`, `2 scripts`, `0 scripts` — one spelling rule for every CLI line."""
+    word = singular if n == 1 else (plural if plural is not None else singular + "s")
+    return f"{n} {word}"
 
 
 def escape_workflow_data(value: str) -> str:
@@ -66,6 +107,16 @@ def _annotation_file(finding: dict, report: dict, input_path: str) -> str:
     sources = report.get("sources") or {}
     path = sources.get(finding.get("path", ""), "")
     if path:
+        # Directory and Rojo source paths are relative to the input root, not to the
+        # repository root. Prefix the input's own directory so a scan of a nested tree
+        # (`repo/src` or `examples/rojo_demo`) points at the real repository file.
+        kind = (report.get("input") or {}).get("kind")
+        if kind in ("directory", "rojo") and input_path:
+            from pathlib import Path as _Path
+            base = _Path(input_path)
+            if not base.is_dir():
+                base = base.parent
+            return _repo_relative(str(base / path))
         return _repo_relative(path)
     if (report.get("input") or {}).get("kind") == "script":
         return _repo_relative(input_path)
@@ -100,10 +151,15 @@ def github_annotations(report: dict, *, input_path: str = "",
             continue
         title = escape_workflow_property(f"{finding['rule_id']} {finding['severity']}")
         file_path = _annotation_file(finding, report, input_path)
-        message = escape_workflow_data(
-            f"{finding.get('title', 'finding')} — {finding.get('consequence', '')} "
-            f"(check: {finding.get('fix', 'see the report')})"
-        )
+        # `check` is the human-facing text attached by _enrich; `fix` is the rule's
+        # internal suggestion. One source of truth for the check sentence, and no
+        # empty `(check: )` when a rule (e.g. ONYX-S001) has nothing to verify.
+        check = check_text(finding)
+        body = (f"{finding.get('title', 'finding')} — "
+                f"{finding.get('consequence', '')}").strip(" —")
+        if check:
+            body += f" (check: {check})"
+        message = escape_workflow_data(body)
         props = [f"title={title}"]
         if file_path:
             props.append(f"file={escape_workflow_property(file_path)}")
@@ -172,6 +228,7 @@ def sarif_document(report: dict, *, input_path: str = "") -> dict:
             "partialFingerprints": {"onyxScan/v1": _fingerprint(finding)},
             "properties": {
                 "severity": finding.get("severity"),
+                **({"check": check_text(finding)} if check_text(finding) else {}),
                 "confidence": finding.get("confidence", ""),
                 "measured": bool(finding.get("measured", True)),
                 "suppressed": bool(finding.get("suppressed")),

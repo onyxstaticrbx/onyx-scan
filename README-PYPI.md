@@ -6,14 +6,14 @@ finding's handler under a mock of the documented Roblox API.
 It is a linter for a narrow class of bug where a client can reach something on the server.
 It is **source-available, not open source** (FSL-1.1-Apache-2.0): read, run and modify it freely,
 including on commercial games; no resale or competing hosted service. It is **not** a security
-audit and not a guarantee. This build is **onyx-scan 0.3.1**; the precision labels were measured
+audit and not a guarantee. This build is **onyx-scan 0.3.2**; the precision labels were measured
 on the 0.2.2 token engine and are not extended to the new cross-file layer.
 
 ```console
 $ onyx scan examples/demo_addcash_before.rbxlx
 
-  1 critical issue found in 1 scripts
-  1 scripts · 17 lines · 1 client-reachable remotes
+  1 critical issue found in 1 script
+  1 script · 17 lines · 1 client-reachable remote
 
   [CRITICAL] ONYX-L001  game.ServerScriptService.AddCash:14
            Remote handler writes a client-chosen value into a currency value
@@ -197,7 +197,7 @@ onyx init --write          # write .github/workflows/onyx.yml and .onyx-baseline
 ```
 
 `init` scans the `--place` (default `.`) locally, records what it finds as **known, not fixed** in
-`.onyx-baseline.json`, and writes a pull-request workflow that installs `onyx-scan==0.3.1`, scans
+`.onyx-baseline.json`, and writes a pull-request workflow that installs `onyx-scan==0.3.2`, scans
 with `--format github --baseline .onyx-baseline.json --fail-on-new`, and keeps
 `permissions: contents: read`. Both actions are pinned to commit SHAs resolved from GitHub's own
 tags when this version was built, not recalled: `actions/checkout` v7.0.1 and
@@ -239,6 +239,15 @@ onyx scan examples/rojo_demo
 
 The mapper supports `.server.lua(u)`, `.client.lua(u)`, plain `.lua(u)` module scripts, `init.lua(u)`, `.meta.json`, `$path`, `$className` and nested projects. A source file above the per-file cap, a `$path` that escapes the project root, a symlink, or a file that is not a Luau script is refused or skipped with a coverage reason; it is never read silently. Unsupported project features are listed in the report. If a studio's layout is not supported, building it with `rojo build` to a `.rbxlx` first is still a valid path — but native project input is the supported workflow here.
 
+A directory of `.lua`/`.luau` files with **no project file** is read as a **plain script directory**:
+
+```
+onyx scan path/to/src
+onyx init path/to/project --place src
+```
+
+The directory becomes a folder tree under the game: each file is a script, `.server.lua`/`.server.luau` is a server Script, `.client.lua`/`.client.luau` is a client LocalScript, and every other file is a module of unknown reachability. `init.lua`/`init.luau` promotes its folder to a module, the Rojo convention. That is enough to resolve *provable* `script.Parent...` requires; service membership is **not guessed**, because a plain directory does not declare it. Symlinks and junctions are skipped, never followed; files and directories are capped by count, bytes and depth; every skipped file is reported in coverage. `onyx verify` is still for place files and Rojo input; a plain directory is a scan input.
+
 ## FAQ
 
 **Does it change my game?** No. It reads a file and prints findings. Nothing is applied.
@@ -247,8 +256,10 @@ The mapper supports `.server.lua(u)`, `.client.lua(u)`, plain `.lua(u)` module s
 leaves your computer.
 
 **What does "0 findings" mean?** Those specific shapes were searched for and not found. It
-does not mean secure. For Rojo input, check the coverage lines: skipped files, parser fallbacks
-and unresolved requires make the result partial, not clean.
+does not mean secure. For Rojo or plain-directory input, check the coverage lines: skipped
+files, parser fallbacks and unresolved requires make the result partial, not clean. When the
+result is partial the headline says so and lists each reason, even when a critical finding is
+also present. A critical result leads with the finding (`1 critical issue found in 2 scripts — partial scan: 1 skipped source file`); a zero-critical result leads with the partial status (`Partial scan: 1 skipped source file — no critical issues found in 2 scripts`) so it cannot read as clean.
 
 **`onyx rules`?** Lists every rule id and what it catches, so a finding's `ONYX-L***` code can be
 looked up by rule id.

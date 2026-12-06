@@ -1,10 +1,45 @@
 # Changelog
 
-Notable changes to `onyx-scan`. The version in each heading matches the `version` field in
-`pyproject.toml`, the `MEASURED_AS_OF` label in `onyx/finding_help.py`, and the footer printed by
-the scanner.
+Notable changes to `onyx-scan`. The version in each release heading matches the `version`
+field in `pyproject.toml` and the footer printed by the scanner. The precision labels are a
+separate thing: they stay at `MEASURED_AS_OF = "onyx-scan 0.2.2"` because no new measurement
+was made for these releases.
 
-## 0.3.1 (unreleased)
+## 0.3.2 (released 2026-12-05)
+
+Patch release. No detection change: rule ids, findings, and the 0.2.2 precision labels are
+unchanged. The 506-place differential against 0.3.1 reports zero finding differences
+(3,028 findings across 129,524 scripts). What changes is the input surface, the report
+wording, and the CI that tests the release.
+
+- Plain script-directory input: `onyx scan path/to/src` and `onyx init TARGET --place src`
+  work for a repository with `.lua`/`.luau` files but no `default.project.json`. The
+  directory becomes a folder tree under the game; `.server.lua(u)` is a server Script,
+  `.client.lua(u)` is a client LocalScript, every other file is a module of unknown
+  reachability, and `init.lua(u)` promotes its folder to a module (the Rojo convention).
+  Only provable `script.Parent...` paths are resolved; service membership is not guessed.
+  Symlinks and junctions are skipped, never followed; files and directories are capped by
+  count, bytes and depth, and every skipped file is named in coverage. Exit codes,
+  baselines, annotations and SARIF keep the same semantics; `onyx verify` remains for
+  place and Rojo input.
+- Honest wording: the headline says `1 script`, not `1 scripts`; units are singular at
+  one; a partial read stays labelled partial even when a critical finding is also present.
+  The human output, GitHub annotation and SARIF now take the check sentence from the same
+  `finding_help.CHECK` text, and `ONYX-S001` has a real check sentence instead of an empty
+  `(check: )`.
+- Privacy: JSON, SARIF, annotations, `init` output, `report-wrong`, baseline errors and
+  scan errors no longer print the user's absolute input path, temporary directory,
+  username or home path. Nested Rojo and plain-directory annotations are now
+  repository-relative (for example `examples/rojo_demo/src/server/main.server.lua`).
+- CI: `actions/checkout`, `actions/setup-python`, `actions/upload-artifact` and
+  `actions/download-artifact` are on Node 24 releases pinned by full commit SHA (the Docker
+  action `pypa/gh-action-pypi-publish` is not a Node action and stays on `release/v1`).
+  One shared stdlib `tools/readme_commands.py` now runs the README commands on Linux,
+  Windows and macOS instead of two drifting shell copies; `tools/check_version.py` fails
+  when the version, README pin or action pins disagree; Linux runs Python 3.10-3.13; and
+  `test-macos.yml` is informational only, explicitly never a release gate.
+
+## 0.3.1 (released 2026-12-05)
 
 Distribution and adoption release. No detection change: the rule ids, findings and the
 0.2.2 precision labels are unchanged (`MEASURED_AS_OF` stays `onyx-scan 0.2.2`), and the
